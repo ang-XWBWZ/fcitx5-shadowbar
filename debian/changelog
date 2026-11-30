@@ -1,3 +1,23 @@
+fcitx5-shadowbar (0.1.5-1) unstable; urgency=medium
+
+  * Experimental dedicated Hy-MT2-1.8B engine, XDNA2 NPU offload & continuous batching:
+    - Add opt-in `dedicated-engine/` (`BUILD_DEDICATED_ENGINE=OFF` default,
+      `--with-dedicated-engine` in `install_user.sh`, `hymt_engine_mode` config):
+      AVX-512VNNI `Q2_0C`/`Q6_K` kernels with L1-contiguous 4x4 panel GEMM,
+      zero-XRT `/dev/accel/accel0` 32-core AMD XDNA2 NPU unified single-PDI offload,
+      multi-slot continuous-batching scheduler, concurrent HTTP server (`--serve --slots`),
+      and `--bench-concurrent` benchmark CLI.
+  * Markdown protection & token-aware text segmentation (`core`):
+    - Preserve Markdown fenced code blocks, inline code, and URLs behind placeholders;
+      add `estimateTextTokens`, `estimateTranslationMaxTokens`, and Markdown-boundary splits.
+  * Standby API wake proxy & Floating UI improvements (`floating-ui`, `fcitx5-addon`):
+    - Add loopback `TyApiWakeProxy` (`allow_api_wake = true`) so idle-unloaded local
+      model ports auto-wake on incoming HTTP requests.
+    - Add Markdown result rendering toggle, segment jump selector, selective source
+      translation, and remaining-segment translation controls.
+
+ -- ang <ang-XWBWZ@users.noreply.github.com>  Mon, 30 Nov 2026 09:24:52 -0500
+
 fcitx5-shadowbar (0.1.4-1) unstable; urgency=medium
 
   * Multi-session translation isolation & focus-loss cleanup:

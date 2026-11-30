@@ -2,6 +2,24 @@
 
 All notable changes to **fcitx5-shadowbar** are documented in this file.
 
+## [0.1.5] - 2026-11-30
+
+### Dedicated `Hy-MT2-1.8B` Engine, XDNA2 NPU Offload, Continuous Batching & UI Enhancements
+
+- **Experimental Dedicated `Hy-MT2-1.8B` Inference Engine (`dedicated-engine/`, Opt-In)**
+  - Gated behind `BUILD_DEDICATED_ENGINE=OFF` by default (`--with-dedicated-engine` in `scripts/install_user.sh` and `hymt_engine_mode = "general" | "dedicated"` in config), keeping default `llama-server` packaging and `.deb` builds untouched.
+  - Pure C++20 `Q2_0C` + `Q6_K` AVX-512VNNI kernels featuring L1/L2-contiguous `4x4` ZMM panel GEMM and 4-token vectorized batched `lm_head` (`gemmRepackedQ6_KQ256`).
+  - Zero-XRT `/dev/accel/accel0` AMD XDNA2 NPU driver (`XdnaDevice`, `NpuQ2GemmEngine`) with 32-core (`8x4`) AIE2p kernels and unified single-PDI K-chunked heterogeneous NPU+CPU offload (`w_gate`/`w_up`/`w_down`/`wq`/`wo`).
+  - Multi-slot continuous-batching scheduler (`StandaloneTranslatorRuntime::stepBatch`) and multi-threaded OpenAI-compatible HTTP server (`--serve --slots N`, `/health`, `/slots`, `/v1/chat/completions`) plus `--bench-concurrent` throughput benchmark CLI.
+
+- **Markdown Protection & Token-Aware Segmentation (`core`)**
+  - Added `protectMarkdownForTranslation` and `restoreMarkdownPlaceholders` to preserve code blocks, inline code, and link/image URLs verbatim across translation.
+  - Added `estimateTextTokens`, `estimateTranslationMaxTokens`, and Markdown structural boundary splitting in `splitTextIntoScrollChunks`.
+
+- **API Standby Wake Gateway & Floating UI Polish (`floating-ui`, `fcitx5-addon`)**
+  - Added `TyApiWakeProxy` loopback wake gateway (`allow_api_wake = true`) and `Standby` lifecycle sync so HTTP requests automatically wake an idle-unloaded local backend.
+  - Added Markdown rendering toggle (`floating_render_markdown`), per-segment jump combo, selective translation controls, and result-edit protection in `FloatingWindow`.
+
 ## [0.1.4] - 2026-11-13
 
 ### Multi-Window Translation Isolation & Focus-Loss UI Cleanup

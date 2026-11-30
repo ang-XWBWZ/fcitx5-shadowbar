@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(fcitx5-shadowbar VERSION 0.1.4 LANGUAGES CXX)
+project(fcitx5-shadowbar VERSION 0.1.5 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
@@ -15,6 +15,7 @@ option(BUILD_FCITX5_ADDON "Build the Fcitx5 module addon (Linux)" ON)
 option(BUILD_CLI_SIM "Build the standalone terminal interactive simulator" ON)
 option(BUILD_FLOATING_UI "Build native Qt6 floating translator and settings UI" ON)
 option(BUILD_TESTS "Build unit and integration tests" ON)
+option(BUILD_DEDICATED_ENGINE "Build experimental dedicated Hy-MT2 operator engine" OFF)
 
 find_package(CURL REQUIRED)
 find_package(nlohmann_json REQUIRED)
@@ -49,6 +50,10 @@ endif()
 if(BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(BUILD_DEDICATED_ENGINE)
+    add_subdirectory(dedicated-engine)
 endif()
 
 install(FILES
