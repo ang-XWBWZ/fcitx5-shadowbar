@@ -1,0 +1,113 @@
+#pragma once
+
+#include "hy_engine/bpe_tokenizer.hpp"
+#include "hy_engine/hunyuan_dense.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace shadowbar::hy_engine {
+
+struct SamplingParams {
+    float temperature = 0.7f;
+    float top_p = 0.8f;
+    int top_k = 20;
+    uint32_t seed = 42;
+};
+
+/// Samples next token ID from logits using top-k, top-p, and temperature (greedy if temp <= 0).
+int32_t sampleNextToken(std::vector<float> &logits,
+                        const SamplingParams &params,
+                        std::mt19937 &rng);
+
+/// High-level multi-slot continuous-batching translation engine combining
+/// `HunyuanDenseModel`, `GgufBpeTokenizer`, per-slot LCP KV cache reuse,
+/// and dynamic prefill+decode micro-batching across concurrent callers.
+class StandaloneTranslatorRuntime {
+public:
+    StandaloneTranslatorRuntime();
+    ~StandaloneTranslatorRuntime();
+
+    StandaloneTranslatorRuntime(const StandaloneTranslatorRuntime &) = delete;
+    StandaloneTranslatorRuntime &operator=(const StandaloneTranslatorRuntime &) = delete;
+
+    bool load(const std::string &model_path,
+              size_t max_ctx = 2048,
+              size_t threads = 10,
+              std::string *error = nullptr,
+              size_t max_slots = 16);
+
+    bool enableNpuPrefill(const std::string &pdi_path,
+                          const std::string &insts_path,
+                          size_t batch_tokens = 64,
+                          size_t npu_mlp_slices = 3,
+                          const std::string &dev_path = "/dev/accel/accel0",
+                          std::string *error = nullptr,
+                          size_t npu_down_chunks = 1,
+                          bool enable_attn_proj = false) {
+        return model_.enableNpuPrefill(pdi_path, insts_path, batch_tokens, npu_mlp_slices,
+                                       dev_path, error, npu_down_chunks, enable_attn_proj);
+    }
+    const HunyuanDenseModel &model() const { return model_; }
+
+    struct GenerateStats {
+        int prompt_tokens = 0;
+        int cached_prefix_tokens = 0;
+        int completion_tokens = 0;
+        double prefill_ms = 0.0;
+        double decode_ms = 0.0;
+        bool truncated = false;
+        ForwardProfile profile;
+    };
+
+    /// Thread-safe concurrent generation; concurrent calls coalesce automatically
+    /// inside the continuous-batching scheduler up to `maxSlots()` parallel sequences.
+    bool generateChat(const std::vector<std::pair<std::string, std::string>> &messages,
+                      int max_tokens,
+                      const SamplingParams &sampling,
+                      const std::function<void(const std::string &piece)> &on_piece,
+                      std::string &full_output,
+                      GenerateStats *stats = nullptr);
+
+    const GgufBpeTokenizer &tokenizer() const { return tokenizer_; }
+    const HyMt2ModelConfig &config() const { return model_.config(); }
+    size_t maxSlots() const { return max_slots_; }
+    size_t activeSlotsCount() const { return active_slots_count_.load(std::memory_order_relaxed); }
+    bool isBusy() const { return activeSlotsCount() > 0; }
+    std::vector<bool> slotBusyStates() const;
+
+private:
+    struct PendingRequest;
+    struct SequenceSlot;
+
+    void startScheduler();
+    void stopScheduler();
+    void schedulerLoop();
+
+    HunyuanDenseModel model_;
+    GgufBpeTokenizer tokenizer_;
+    size_t max_ctx_ = 2048;
+    size_t max_slots_ = 0;
+    std::vector<SequenceSlot> slots_;
+
+    mutable std::mutex queue_mu_;
+    std::condition_variable queue_cv_;
+    std::deque<std::shared_ptr<PendingRequest>> waiting_queue_;
+    bool stop_scheduler_ = false;
+    std::thread scheduler_thread_;
+    std::atomic<size_t> active_slots_count_{0};
+};
+
+/// Multi-threaded loopback HTTP/1.1 server exposing `/health`, `/slots`, and concurrent `/v1/chat/completions`.
+int runHttpServer(StandaloneTranslatorRuntime &runtime, int port);
+
+} // namespace shadowbar::hy_engine

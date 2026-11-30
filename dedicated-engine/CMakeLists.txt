@@ -1,0 +1,38 @@
+cmake_minimum_required(VERSION 3.20)
+
+add_library(shadowbar_op_core STATIC
+    src/bpe_tokenizer.cpp
+    src/cpu_caps.cpp
+    src/q2_0c.cpp
+    src/q6_k.cpp
+    src/gguf_loader.cpp
+    src/hunyuan_dense.cpp
+    src/http_server.cpp
+    src/npu_q2_gemm.cpp
+    src/thread_pool.cpp
+    src/xdna_device.cpp
+)
+target_include_directories(shadowbar_op_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_features(shadowbar_op_core PUBLIC cxx_std_20)
+target_compile_options(shadowbar_op_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(shadowbar_op_core PUBLIC
+    Threads::Threads
+    nlohmann_json::nlohmann_json
+)
+
+add_executable(shadowbar-hy-engine
+    src/main.cpp
+)
+target_link_libraries(shadowbar-hy-engine PRIVATE shadowbar_op_core)
+target_compile_options(shadowbar-hy-engine PRIVATE -Wall -Wextra -Wpedantic)
+
+if(BUILD_TESTS)
+    add_executable(test_dedicated_ops
+        tests/test_dedicated_ops.cpp
+    )
+    target_link_libraries(test_dedicated_ops PRIVATE shadowbar_op_core)
+    target_compile_options(test_dedicated_ops PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME shadowbar_dedicated_ops COMMAND test_dedicated_ops)
+endif()

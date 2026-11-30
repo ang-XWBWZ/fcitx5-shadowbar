@@ -1,0 +1,739 @@
+#include "hy_engine/http_server.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstring>
+#include <iostream>
+#include <netinet/in.h>
+#include <numeric>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace shadowbar::hy_engine {
+
+namespace {
+
+int32_t sampleNextTokenSpan(const float *logits,
+                            size_t n,
+                            const SamplingParams &params,
+                            std::mt19937 &rng) {
+    if (!logits || n == 0) {
+        return 0;
+    }
+    if (params.temperature <= 1e-4f || params.top_k == 1) {
+        size_t best = 0;
+        float best_val = logits[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (logits[i] > best_val) {
+                best_val = logits[i];
+                best = i;
+            }
+        }
+        return static_cast<int32_t>(best);
+    }
+
+    const size_t k =
+        (params.top_k > 0) ? std::min<size_t>(static_cast<size_t>(params.top_k), n)
+                           : std::min<size_t>(40, n);
+
+    std::vector<std::pair<float, int32_t>> cands;
+    cands.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        cands.emplace_back(logits[i], static_cast<int32_t>(i));
+    }
+    std::partial_sort(
+        cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(),
+        [](const auto &a, const auto &b) { return a.first > b.first; });
+    cands.resize(k);
+
+    const float inv_t = 1.0f / std::max(1e-4f, params.temperature);
+    const float max_l = cands.front().first;
+    double sum_p = 0.0;
+    std::vector<double> probs(k);
+    for (size_t i = 0; i < k; ++i) {
+        probs[i] = std::exp(static_cast<double>((cands[i].first - max_l) * inv_t));
+        sum_p += probs[i];
+    }
+    const double inv_sum = (sum_p > 0.0) ? (1.0 / sum_p) : 1.0;
+    for (double &p : probs) {
+        p *= inv_sum;
+    }
+
+    size_t keep = k;
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        double cum = 0.0;
+        for (size_t i = 0; i < k; ++i) {
+            cum += probs[i];
+            if (cum >= static_cast<double>(params.top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+
+    std::discrete_distribution<size_t> dist(probs.begin(),
+                                            probs.begin() + static_cast<std::ptrdiff_t>(keep));
+    return cands[dist(rng)].second;
+}
+
+} // namespace
+
+int32_t sampleNextToken(std::vector<float> &logits,
+                        const SamplingParams &params,
+                        std::mt19937 &rng) {
+    return sampleNextTokenSpan(logits.data(), logits.size(), params, rng);
+}
+
+struct StandaloneTranslatorRuntime::PendingRequest {
+    std::vector<int32_t> prompt_tokens;
+    int max_tokens = 256;
+    SamplingParams sampling;
+    std::function<void(const std::string &piece)> on_piece;
+    std::string full_output;
+    GenerateStats *stats = nullptr;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool finished = false;
+    bool ok = false;
+};
+
+struct StandaloneTranslatorRuntime::SequenceSlot {
+    HunyuanKVCache kv;
+    std::vector<int32_t> cached_prompt_tokens;
+
+    bool active = false;
+    bool prefilling = false;
+    std::shared_ptr<PendingRequest> req;
+    size_t lcp = 0;
+    size_t prompt_cursor = 0;
+    size_t decode_pos = 0;
+    int limit = 1;
+    int comp_count = 0;
+    int32_t next_token = 0;
+    bool hit_eos = false;
+    std::mt19937 rng{42};
+    std::chrono::steady_clock::time_point t_start;
+    std::chrono::steady_clock::time_point t_first_token;
+    bool has_first_token = false;
+};
+
+StandaloneTranslatorRuntime::StandaloneTranslatorRuntime() = default;
+
+StandaloneTranslatorRuntime::~StandaloneTranslatorRuntime() {
+    stopScheduler();
+}
+
+void StandaloneTranslatorRuntime::startScheduler() {
+    stopScheduler();
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stop_scheduler_ = false;
+    }
+    scheduler_thread_ = std::thread(&StandaloneTranslatorRuntime::schedulerLoop, this);
+}
+
+void StandaloneTranslatorRuntime::stopScheduler() {
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stop_scheduler_ = true;
+        for (auto &req : waiting_queue_) {
+            std::lock_guard<std::mutex> rlk(req->mu);
+            req->ok = false;
+            req->finished = true;
+            req->cv.notify_all();
+        }
+        waiting_queue_.clear();
+    }
+    queue_cv_.notify_all();
+    if (scheduler_thread_.joinable()) {
+        scheduler_thread_.join();
+    }
+}
+
+std::vector<bool> StandaloneTranslatorRuntime::slotBusyStates() const {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    std::vector<bool> res(slots_.size(), false);
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        res[i] = slots_[i].active;
+    }
+    return res;
+}
+
+bool StandaloneTranslatorRuntime::load(const std::string &model_path,
+                                       size_t max_ctx,
+                                       size_t threads,
+                                       std::string *error,
+                                       size_t max_slots) {
+    stopScheduler();
+    if (!tokenizer_.loadFromGguf(model_path, error)) {
+        return false;
+    }
+    if (!model_.loadFromGguf(model_path, threads, error)) {
+        return false;
+    }
+    max_ctx_ = std::max<size_t>(256, max_ctx);
+    const size_t n_slots = std::max<size_t>(1, max_slots);
+    max_slots_ = n_slots;
+    slots_.clear();
+    slots_.resize(n_slots);
+    // Pre-allocate slot 0 so single-request latency pays zero allocation overhead.
+    slots_[0].kv = model_.createKvCache(max_ctx_);
+    startScheduler();
+    return true;
+}
+
+void StandaloneTranslatorRuntime::schedulerLoop() {
+    using Clock = std::chrono::steady_clock;
+    constexpr size_t kMaxBatchTokens = 64;
+
+    const size_t vocab_size = model_.vocabSize();
+    const int32_t eos_id = tokenizer_.eosId();
+    const int32_t eot_id = 120008;
+    const int32_t bos_id = tokenizer_.bosId();
+
+    BatchWorkspace ws;
+    std::vector<float> single_logits;
+    std::vector<HunyuanKVCache *> slot_kv_ptrs(slots_.size(), nullptr);
+
+    auto finish_slot = [&](SequenceSlot &slot, bool ok) {
+        const auto req = slot.req;
+        if (req && req->stats) {
+            const auto t_end = Clock::now();
+            const double prefill_ms =
+                slot.has_first_token
+                    ? std::chrono::duration<double, std::milli>(slot.t_first_token - slot.t_start)
+                          .count()
+                    : std::chrono::duration<double, std::milli>(t_end - slot.t_start).count();
+            const double decode_ms =
+                slot.has_first_token
+                    ? std::chrono::duration<double, std::milli>(t_end - slot.t_first_token).count()
+                    : 0.0;
+            req->stats->prompt_tokens = static_cast<int>(req->prompt_tokens.size());
+            req->stats->cached_prefix_tokens = static_cast<int>(slot.lcp);
+            req->stats->completion_tokens = slot.comp_count;
+            req->stats->prefill_ms = prefill_ms;
+            req->stats->decode_ms = decode_ms;
+            req->stats->truncated = (!slot.hit_eos && slot.comp_count >= slot.limit);
+        }
+        slot.active = false;
+        slot.prefilling = false;
+        slot.req.reset();
+        if (req) {
+            std::lock_guard<std::mutex> rlk(req->mu);
+            req->ok = ok;
+            req->finished = true;
+            req->cv.notify_all();
+        }
+    };
+
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            queue_cv_.wait(lk, [&]() {
+                if (stop_scheduler_) return true;
+                if (!waiting_queue_.empty()) return true;
+                for (const auto &s : slots_) {
+                    if (s.active) return true;
+                }
+                return false;
+            });
+            if (stop_scheduler_) {
+                for (auto &s : slots_) {
+                    if (s.active) finish_slot(s, false);
+                }
+                active_slots_count_.store(0, std::memory_order_relaxed);
+                return;
+            }
+
+            // Admit waiting requests into idle slots (prefer longest LCP prefix cache hit).
+            while (!waiting_queue_.empty()) {
+                size_t best_slot = slots_.size();
+                size_t best_lcp = 0;
+                const auto &req = waiting_queue_.front();
+                for (size_t i = 0; i < slots_.size(); ++i) {
+                    if (slots_[i].active) continue;
+                    size_t lcp = 0;
+                    const size_t lim =
+                        std::min(slots_[i].cached_prompt_tokens.size(), req->prompt_tokens.size());
+                    while (lcp < lim && slots_[i].cached_prompt_tokens[lcp] == req->prompt_tokens[lcp]) {
+                        ++lcp;
+                    }
+                    if (best_slot == slots_.size() || lcp > best_lcp) {
+                        best_slot = i;
+                        best_lcp = lcp;
+                    }
+                }
+                if (best_slot == slots_.size()) {
+                    break;
+                }
+                waiting_queue_.pop_front();
+
+                auto &s = slots_[best_slot];
+                if (s.kv.max_seq == 0) {
+                    s.kv = model_.createKvCache(max_ctx_);
+                }
+                if (best_lcp >= req->prompt_tokens.size()) {
+                    best_lcp = req->prompt_tokens.size() - 1;
+                }
+                s.active = true;
+                s.prefilling = true;
+                s.req = req;
+                s.lcp = best_lcp;
+                s.prompt_cursor = best_lcp;
+                s.decode_pos = req->prompt_tokens.size();
+                s.limit = std::clamp(
+                    req->max_tokens, 1,
+                    static_cast<int>(s.kv.max_seq - req->prompt_tokens.size()));
+                s.comp_count = 0;
+                s.next_token = 0;
+                s.hit_eos = false;
+                s.rng.seed(req->sampling.seed);
+                s.t_start = Clock::now();
+                s.has_first_token = false;
+                s.cached_prompt_tokens = req->prompt_tokens;
+                slot_kv_ptrs[best_slot] = &s.kv;
+            }
+
+            size_t active_cnt = 0;
+            for (const auto &s : slots_) {
+                if (s.active) ++active_cnt;
+            }
+            active_slots_count_.store(active_cnt, std::memory_order_relaxed);
+        }
+
+        // Assemble mixed decode + prefill token batch across all active slots.
+        std::vector<BatchTokenInput> batch;
+        std::vector<size_t> logit_slots;
+        batch.reserve(kMaxBatchTokens);
+        logit_slots.reserve(slots_.size());
+
+        // 1) All ready decoding slots contribute 1 token each.
+        for (size_t i = 0; i < slots_.size() && batch.size() < kMaxBatchTokens; ++i) {
+            auto &s = slots_[i];
+            if (!s.active || s.prefilling) continue;
+            batch.push_back({s.next_token, i, s.decode_pos, true});
+            logit_slots.push_back(i);
+            ++s.decode_pos;
+        }
+
+        // 2) Prefilling slots consume remaining batch capacity cleanly.
+        for (size_t i = 0; i < slots_.size() && batch.size() < kMaxBatchTokens; ++i) {
+            auto &s = slots_[i];
+            if (!s.active || !s.prefilling) continue;
+            const size_t total = s.req->prompt_tokens.size();
+            while (s.prompt_cursor < total && batch.size() < kMaxBatchTokens) {
+                const bool is_last = (s.prompt_cursor + 1 == total);
+                batch.push_back({s.req->prompt_tokens[s.prompt_cursor], i, s.prompt_cursor, is_last});
+                ++s.prompt_cursor;
+                if (is_last) {
+                    s.prefilling = false;
+                    logit_slots.push_back(i);
+                    break;
+                }
+            }
+        }
+
+        if (batch.empty()) {
+            continue;
+        }
+
+        bool step_ok = false;
+        ForwardProfile step_prof;
+        bool want_prof = false;
+        for (const auto &s : slots_) {
+            if (s.active && s.req && s.req->stats) {
+                want_prof = true;
+                break;
+            }
+        }
+        if (batch.size() == 1) {
+            const auto &it = batch[0];
+            step_ok = model_.forwardToken(
+                it.token_id, it.pos, slots_[it.slot_idx].kv,
+                it.need_logits ? &single_logits : nullptr, nullptr,
+                want_prof ? &step_prof : nullptr);
+        } else {
+            step_ok = model_.stepBatch(
+                batch.data(), batch.size(), slot_kv_ptrs.data(), slots_.size(), ws,
+                want_prof ? &step_prof : nullptr);
+        }
+
+        if (!step_ok) {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            for (const auto &it : batch) {
+                if (slots_[it.slot_idx].active) {
+                    finish_slot(slots_[it.slot_idx], false);
+                }
+            }
+            continue;
+        }
+
+        if (want_prof) {
+            for (auto &s : slots_) {
+                if (s.active && s.req && s.req->stats) {
+                    auto &p = s.req->stats->profile;
+                    p.embd_ms += step_prof.embd_ms;
+                    p.qkv_ms += step_prof.qkv_ms;
+                    p.rope_norm_ms += step_prof.rope_norm_ms;
+                    p.attn_ms += step_prof.attn_ms;
+                    p.wo_ms += step_prof.wo_ms;
+                    p.mlp_ms += step_prof.mlp_ms;
+                    p.lm_head_ms += step_prof.lm_head_ms;
+                }
+            }
+        }
+
+        // Sample next tokens & trigger per-request completion/callbacks outside lock.
+        std::vector<size_t> slots_to_finish;
+        for (size_t k = 0; k < logit_slots.size(); ++k) {
+            const size_t s_idx = logit_slots[k];
+            auto &s = slots_[s_idx];
+            if (!s.active) continue;
+            if (!s.has_first_token) {
+                s.t_first_token = Clock::now();
+                s.has_first_token = true;
+            }
+            const float *logits_ptr = (batch.size() == 1)
+                                          ? single_logits.data()
+                                          : (ws.logits_batch.data() + k * vocab_size);
+            const int32_t tok =
+                sampleNextTokenSpan(logits_ptr, vocab_size, s.req->sampling, s.rng);
+            if (tok == eos_id || tok == eot_id || tok == bos_id) {
+                s.hit_eos = true;
+                slots_to_finish.push_back(s_idx);
+                continue;
+            }
+            ++s.comp_count;
+            const std::string piece = tokenizer_.decodePiece(tok, true);
+            if (!piece.empty()) {
+                s.req->full_output += piece;
+                if (s.req->on_piece) {
+                    s.req->on_piece(piece);
+                }
+            }
+            s.next_token = tok;
+            if (s.comp_count >= s.limit || s.decode_pos >= s.kv.max_seq) {
+                slots_to_finish.push_back(s_idx);
+            }
+        }
+
+        if (!slots_to_finish.empty()) {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            for (const size_t s_idx : slots_to_finish) {
+                if (slots_[s_idx].active) {
+                    finish_slot(slots_[s_idx], true);
+                }
+            }
+            size_t active_cnt = 0;
+            for (const auto &s : slots_) {
+                if (s.active) ++active_cnt;
+            }
+            active_slots_count_.store(active_cnt, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool StandaloneTranslatorRuntime::generateChat(
+    const std::vector<std::pair<std::string, std::string>> &messages,
+    int max_tokens,
+    const SamplingParams &sampling,
+    const std::function<void(const std::string &piece)> &on_piece,
+    std::string &full_output,
+    GenerateStats *stats) {
+    full_output.clear();
+    if (slots_.empty()) {
+        return false;
+    }
+    std::vector<int32_t> prompt_tokens = tokenizer_.encodeChatPrompt(messages, true);
+    if (prompt_tokens.empty() || prompt_tokens.size() >= max_ctx_) {
+        return false;
+    }
+
+    auto req = std::make_shared<PendingRequest>();
+    req->prompt_tokens = std::move(prompt_tokens);
+    req->max_tokens = max_tokens;
+    req->sampling = sampling;
+    req->on_piece = on_piece;
+    req->stats = stats;
+
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        if (stop_scheduler_) {
+            return false;
+        }
+        waiting_queue_.push_back(req);
+    }
+    queue_cv_.notify_one();
+
+    {
+        std::unique_lock<std::mutex> lk(req->mu);
+        req->cv.wait(lk, [&]() { return req->finished; });
+    }
+    if (req->ok) {
+        full_output = std::move(req->full_output);
+    }
+    return req->ok;
+}
+
+namespace {
+
+bool sendAll(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void sendHttpJson(int fd, int status, const std::string &body) {
+    const char *reason = (status == 200) ? "OK" : "Bad Request";
+    std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + reason +
+                      "\r\nContent-Type: application/json\r\n"
+                      "Content-Length: " +
+                      std::to_string(body.size()) +
+                      "\r\nConnection: close\r\n\r\n";
+    sendAll(fd, hdr.data(), hdr.size());
+    sendAll(fd, body.data(), body.size());
+}
+
+std::string toLowerAscii(std::string s) {
+    for (char &ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return s;
+}
+
+bool readHttpRequest(int fd, std::string &method, std::string &path, std::string &body) {
+    std::string raw;
+    char buf[4096];
+    size_t hdr_end = std::string::npos;
+    while (hdr_end == std::string::npos) {
+        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            return false;
+        }
+        raw.append(buf, static_cast<size_t>(n));
+        hdr_end = raw.find("\r\n\r\n");
+        if (raw.size() > 256u * 1024u) {
+            return false;
+        }
+    }
+
+    const std::string headers = raw.substr(0, hdr_end);
+    const size_t line_end = headers.find("\r\n");
+    const std::string req_line =
+        (line_end == std::string::npos) ? headers : headers.substr(0, line_end);
+    const size_t sp1 = req_line.find(' ');
+    const size_t sp2 = (sp1 == std::string::npos) ? std::string::npos
+                                                  : req_line.find(' ', sp1 + 1);
+    if (sp1 == std::string::npos || sp2 == std::string::npos) {
+        return false;
+    }
+    method = req_line.substr(0, sp1);
+    path = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+
+    size_t content_len = 0;
+    const std::string lower_hdrs = toLowerAscii(headers);
+    if (const size_t cl_pos = lower_hdrs.find("content-length:");
+        cl_pos != std::string::npos) {
+        content_len = static_cast<size_t>(
+            std::strtoull(lower_hdrs.c_str() + cl_pos + 15, nullptr, 10));
+    }
+
+    body = raw.substr(hdr_end + 4);
+    while (body.size() < content_len) {
+        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        body.append(buf, static_cast<size_t>(n));
+    }
+    if (body.size() > content_len && content_len > 0) {
+        body.resize(content_len);
+    }
+    return true;
+}
+
+} // namespace
+
+int runHttpServer(StandaloneTranslatorRuntime &runtime, int port) {
+    std::signal(SIGPIPE, SIG_IGN);
+
+    const int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        std::cerr << "Error: failed to create socket\n";
+        return 1;
+    }
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    if (bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+        listen(srv, 64) != 0) {
+        std::cerr << "Error: failed to bind/listen on 127.0.0.1:" << port << "\n";
+        close(srv);
+        return 1;
+    }
+
+    std::cout << "shadowbar-hy-engine listening on http://127.0.0.1:" << port
+              << " (max_slots=" << runtime.maxSlots() << ")\n"
+              << std::flush;
+
+    std::atomic<size_t> active_handlers{0};
+    const size_t max_handlers = std::max<size_t>(32, runtime.maxSlots() * 4);
+
+    auto handle_client = [&](int cli) {
+        struct HandlerGuard {
+            int fd;
+            std::atomic<size_t> &cnt;
+            ~HandlerGuard() {
+                close(fd);
+                cnt.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } guard{cli, active_handlers};
+
+        std::string method, path, body;
+        if (!readHttpRequest(cli, method, path, body)) {
+            return;
+        }
+
+        if (method == "GET" && path == "/health") {
+            sendHttpJson(cli, 200, R"({"status":"ok"})");
+            return;
+        }
+
+        if (method == "GET" && path == "/slots") {
+            const auto states = runtime.slotBusyStates();
+            nlohmann::json arr = nlohmann::json::array();
+            for (size_t i = 0; i < states.size(); ++i) {
+                arr.push_back({{"id", i}, {"is_processing", states[i]}});
+            }
+            sendHttpJson(cli, 200, arr.dump());
+            return;
+        }
+
+        if (method == "GET" && (path == "/v1/models" || path == "/models")) {
+            sendHttpJson(
+                cli, 200,
+                R"({"object":"list","data":[{"id":"hy-mt2-1.8b-2bit","object":"model"}]})");
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/chat/completions") {
+            try {
+                const auto j = nlohmann::json::parse(body);
+                std::vector<std::pair<std::string, std::string>> msgs;
+                if (j.contains("messages") && j["messages"].is_array()) {
+                    for (const auto &m : j["messages"]) {
+                        msgs.emplace_back(m.value("role", "user"),
+                                          m.value("content", ""));
+                    }
+                }
+                SamplingParams sp;
+                sp.temperature = j.value("temperature", 0.7f);
+                sp.top_p = j.value("top_p", 0.8f);
+                sp.top_k = j.value("top_k", 20);
+                sp.seed = j.value("seed", 42u);
+                const int max_tokens = j.value("max_tokens", 512);
+                const bool stream = j.value("stream", false);
+
+                if (stream) {
+                    const std::string hdr =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\n"
+                        "Connection: close\r\n\r\n";
+                    sendAll(cli, hdr.data(), hdr.size());
+
+                    std::string full_out;
+                    StandaloneTranslatorRuntime::GenerateStats stats;
+                    runtime.generateChat(
+                        msgs, max_tokens, sp,
+                        [&](const std::string &piece) {
+                            nlohmann::json ev = {
+                                {"choices",
+                                 nlohmann::json::array(
+                                     {{{"index", 0},
+                                       {"delta", {{"content", piece}}}}})}};
+                            const std::string frame = "data: " + ev.dump() + "\n\n";
+                            sendAll(cli, frame.data(), frame.size());
+                        },
+                        full_out, &stats);
+
+                    nlohmann::json final_ev = {
+                        {"choices",
+                         nlohmann::json::array(
+                             {{{"index", 0},
+                               {"delta", nlohmann::json::object()},
+                               {"finish_reason", stats.truncated ? "length" : "stop"}}})},
+                        {"usage",
+                         {{"prompt_tokens", stats.prompt_tokens},
+                          {"completion_tokens", stats.completion_tokens},
+                          {"total_tokens",
+                           stats.prompt_tokens + stats.completion_tokens}}}};
+                    const std::string end_frames =
+                        "data: " + final_ev.dump() + "\n\ndata: [DONE]\n\n";
+                    sendAll(cli, end_frames.data(), end_frames.size());
+                } else {
+                    std::string full_out;
+                    StandaloneTranslatorRuntime::GenerateStats stats;
+                    runtime.generateChat(msgs, max_tokens, sp, {}, full_out, &stats);
+                    nlohmann::json resp = {
+                        {"choices",
+                         nlohmann::json::array(
+                             {{{"index", 0},
+                               {"message",
+                                {{"role", "assistant"}, {"content", full_out}}},
+                               {"finish_reason", stats.truncated ? "length" : "stop"}}})},
+                        {"usage",
+                         {{"prompt_tokens", stats.prompt_tokens},
+                          {"completion_tokens", stats.completion_tokens},
+                          {"total_tokens",
+                           stats.prompt_tokens + stats.completion_tokens}}}};
+                    sendHttpJson(cli, 200, resp.dump());
+                }
+            } catch (const std::exception &e) {
+                nlohmann::json err = {{"error", {{"message", e.what()}}}};
+                sendHttpJson(cli, 400, err.dump());
+            }
+            return;
+        }
+
+        sendHttpJson(cli, 404, R"({"error":"not found"})");
+    };
+
+    for (;;) {
+        const int cli = accept(srv, nullptr, nullptr);
+        if (cli < 0) {
+            continue;
+        }
+        if (active_handlers.load(std::memory_order_relaxed) >= max_handlers) {
+            sendHttpJson(cli, 503, R"({"error":"server busy"})");
+            close(cli);
+            continue;
+        }
+        active_handlers.fetch_add(1, std::memory_order_relaxed);
+        std::thread(handle_client, cli).detach();
+    }
+
+    close(srv);
+    return 0;
+}
+
+} // namespace shadowbar::hy_engine

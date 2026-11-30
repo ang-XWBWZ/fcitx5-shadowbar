@@ -1,0 +1,25 @@
+#pragma once
+
+#include <string>
+
+namespace shadowbar::hy_engine {
+
+/// Detected host CPU SIMD capabilities relevant to specialized low-bit operators.
+struct CpuCapabilities {
+    bool avx2 = false;
+    bool fma = false;
+    bool avx512f = false;
+    bool avx512bw = false;
+    bool avx512vl = false;
+    bool avx512vnni = false;
+    bool avx512vbmi = false;
+    bool gfni = false;
+};
+
+/// Probes runtime CPU ISA support (safe fallback to all-false on non-x86_64 hosts).
+CpuCapabilities detectCpuCapabilities();
+
+/// Formats detected capabilities as a concise single-line summary string.
+std::string formatCpuCapabilities(const CpuCapabilities &caps);
+
+} // namespace shadowbar::hy_engine

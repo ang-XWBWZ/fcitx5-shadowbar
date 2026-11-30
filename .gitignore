@@ -60,3 +60,5 @@ config/config.toml
 *~
 .DS_Store
 Testing/
+__pycache__/
+*.py[cod]

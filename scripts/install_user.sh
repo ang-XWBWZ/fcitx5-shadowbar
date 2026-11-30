@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 
 INSTALL_LLAMA_MODE="none"
+WITH_DEDICATED_ENGINE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-llama-server)
@@ -15,15 +16,22 @@ while [[ $# -gt 0 ]]; do
             INSTALL_LLAMA_MODE="source"
             shift
             ;;
+        --with-dedicated-engine)
+            WITH_DEDICATED_ENGINE=1
+            shift
+            ;;
         -h|--help)
             cat <<EOF
-Usage: $0 [--with-llama-server | --build-llama-server]
+Usage: $0 [--with-llama-server | --build-llama-server] [--with-dedicated-engine]
 
 Options:
-  --with-llama-server   Also install the patched llama-server (Q2_0C + Vulkan) into
-                        ~/.local/share/shadowbar/bin/llama-server (downloads prebuilt
-                        release archive first, or builds from source on fallback).
-  --build-llama-server  Force compiling the patched llama-server from source.
+  --with-llama-server     Also install the patched llama-server (Q2_0C + Vulkan) into
+                          ~/.local/share/shadowbar/bin/llama-server (downloads prebuilt
+                          release archive first, or builds from source on fallback).
+  --build-llama-server    Force compiling the patched llama-server from source.
+  --with-dedicated-engine Also build and install the experimental dedicated Hy-MT2
+                          operator engine (shadowbar-hy-engine) into
+                          ~/.local/share/shadowbar/bin/shadowbar-hy-engine.
 EOF
             exit 0
             ;;
@@ -34,7 +42,11 @@ EOF
     esac
 done
 
-cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}"
+CMAKE_ARGS=(-S "${ROOT_DIR}" -B "${BUILD_DIR}")
+if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]]; then
+    CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Release -DBUILD_DEDICATED_ENGINE=ON)
+fi
+cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j
 
 LIB_DEST="${HOME}/.local/lib/fcitx5"
@@ -90,6 +102,11 @@ echo "配置文件: ${CFG_DEST}/config.toml"
 echo "环境文件: ${ENV_FILE}"
 
 ENGINE_DEST="${XDG_DATA_HOME:-${HOME}/.local/share}/shadowbar/bin/llama-server"
+DEDICATED_DEST="${XDG_DATA_HOME:-${HOME}/.local/share}/shadowbar/bin/shadowbar-hy-engine"
+if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]] && [[ -x "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" ]]; then
+    mkdir -p "$(dirname "${DEDICATED_DEST}")"
+    install -m 755 "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" "${DEDICATED_DEST}"
+fi
 if [[ "${INSTALL_LLAMA_MODE}" == "prebuilt" ]]; then
     echo
     echo "[ShadowBar] 正在安装专版 llama-server (Q2_0C + hunyuan-dense + Vulkan)..."
