@@ -23,8 +23,14 @@ struct TyModelSpec {
 /// Normalizes variant string to `"2bit"` (default, including legacy `"1.25bit"`) or `"custom"`.
 QString normalizeTyVariant(const QString &variant);
 
+/// Normalizes runtime engine selection to `"general"` (default `llama-server`) or `"dedicated"` (`shadowbar-hy-engine`).
+QString normalizeTyEngineMode(const QString &mode);
+
 /// Normalizes inference backend preference to `"auto"`, `"vulkan"`, or `"cpu"`.
 QString normalizeTyBackend(const QString &backend);
+
+/// Normalizes process backend token passed to `TyModelManager` (`"dedicated"`, `"auto"`, `"vulkan"`, `"cpu"`).
+QString normalizeTyRuntimeBackend(const QString &backend);
 
 /// Returns GPU offload layers (`99` for `"auto"`/`"vulkan"`, `0` for `"cpu"`).
 int tyBackendGpuLayers(const QString &backend);
@@ -47,6 +53,9 @@ QString defaultShadowbarShareDir();
 /// Resolves default managed `llama-server` install destination (`~/.local/share/shadowbar/bin/llama-server`).
 QString defaultTyServerInstallPath();
 
+/// Resolves default managed `shadowbar-hy-engine` install destination (`~/.local/share/shadowbar/bin/shadowbar-hy-engine`).
+QString defaultDedicatedEngineInstallPath();
+
 /// Resolves default `.gguf` file path for `"2bit"`.
 QString defaultTyModelPath(const QString &variant);
 
@@ -56,12 +65,30 @@ QString resolvedTyModelPath(const ShadowConfig &cfg, const QString &variant);
 /// Resolves `llama-server` binary from config, `~/.local/share/shadowbar/bin`, or `PATH`.
 QString resolvedTyServerBinary(const ShadowConfig &cfg);
 
+/// Resolves dedicated `shadowbar-hy-engine` binary from config, `~/.local/share/shadowbar/bin`, or `PATH`.
+QString resolvedDedicatedEngineBinary(const ShadowConfig &cfg);
+
+/// Returns true only when `hymt_engine_mode == "dedicated"` AND variant is `"2bit"`.
+bool shouldUseDedicatedEngine(const ShadowConfig &cfg, const QString &variant);
+
+/// Resolves active runtime binary (`shadowbar-hy-engine` or `llama-server`) for `(cfg, variant)`.
+QString resolvedTyRuntimeBinary(const ShadowConfig &cfg, const QString &variant);
+
+/// Resolves active runtime backend mode (`"dedicated"` or `"auto"`/`"vulkan"`/`"cpu"`).
+QString resolvedTyRuntimeBackend(const ShadowConfig &cfg, const QString &variant);
+
 /// Constructs validated CLI arguments for spawning local `llama-server`.
 QStringList buildTyServerArgs(const QString &model_path,
                               int port,
                               int threads,
                               int ctx_size = 2048,
                               int gpu_layers = 0);
+
+/// Constructs validated CLI arguments for spawning local `shadowbar-hy-engine`.
+QStringList buildDedicatedEngineArgs(const QString &model_path,
+                                     int port,
+                                     int threads,
+                                     int ctx_size = 4096);
 
 /// Builds loopback OpenAI-compatible chat completions endpoint URL.
 QString tyChatCompletionsEndpoint(int port);

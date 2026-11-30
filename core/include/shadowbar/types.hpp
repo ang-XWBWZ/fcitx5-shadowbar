@@ -115,21 +115,25 @@ struct ShadowConfig {
     bool floating_show_orb = false;
     bool floating_pinned = false;
     bool floating_result_only = false;
+    bool floating_render_markdown = true;
     int floating_font_scale = 100;
     int floating_segment_chars = 500;
 
     // Local Hunyuan Hy-MT2-1.8B (2bit / custom GGUF) runtime preferences ([hymt])
     std::string hymt_variant = "2bit"; // "2bit" (Hy-MT2-1.8B) or "custom"
+    std::string hymt_engine_mode = "general"; // "general" (llama-server) or "dedicated" (shadowbar-hy-engine)
     std::string hymt_backend = "auto"; // "auto" (Vulkan preferred, CPU fallback), "vulkan", or "cpu"
     int hymt_port = 18081;
     int hymt_threads = 0; // 0 = auto CPU threads
     int hymt_idle_unload_sec = 300; // Auto-unload idle llama-server after N seconds (0 = never)
     std::string hymt_mirror = "huggingface"; // "huggingface" or "hf-mirror"
     std::string hymt_server_path;
+    std::string hymt_dedicated_engine_path;
     std::string hymt_model_125bit_path; // Legacy unused config key retained for TOML compatibility
     std::string hymt_model_2bit_path;
     std::string hymt_custom_model_path;
     bool hymt_auto_start = true;
+    bool hymt_allow_api_wake = true;
 
     static ShadowConfig makeDefault();
     const Preset *findPreset(const std::string &id) const;
@@ -210,6 +214,7 @@ struct TranslationResult {
     bool ok = false;
     bool is_final = true;
     bool from_offline_dict = false;
+    bool truncated = false;
     std::string translated_text;
     std::string error_message;
 };

@@ -36,6 +36,7 @@ class QShowEvent;
 class QSizeGrip;
 class QSplitter;
 class QStackedWidget;
+class QTextEdit;
 class QTimer;
 class QToolButton;
 
@@ -61,6 +62,7 @@ public slots:
     Q_SCRIPTABLE void Show();
     Q_SCRIPTABLE void ShowSettings();
     Q_SCRIPTABLE void SyncOrb();
+    Q_SCRIPTABLE void Standby();
     Q_SCRIPTABLE void WakeTy();
     Q_SCRIPTABLE void ResetWindow();
     Q_SCRIPTABLE void QuitApp();
@@ -88,6 +90,8 @@ private:
         bool loading = false;
         bool failed = false;
         bool from_offline = false;
+        bool user_edited = false;
+        bool truncated = false;
         QString error;
     };
 
@@ -105,6 +109,7 @@ private:
     void cancelPopupTranslation();
     void setPopupTyBusy(bool busy);
     void maybePrewarmLocalTyServer();
+    void wakeLocalTyServer(bool require_auto_start);
 
     void readClipboardAndTranslate(bool force);
     void syncClipboardMonitorState();
@@ -112,10 +117,23 @@ private:
     void onClipboardAvoided(ClipboardAvoidReason reason, bool force);
     void scheduleTranslation(bool immediate);
     void dispatchTranslation(bool immediate, bool bypass_cache = false);
+    void dispatchTextTranslation(const std::string &text,
+                                 bool immediate,
+                                 bool bypass_cache = false);
     void pumpNextSegmentTranslation(bool immediate);
+    void translateSegmentAt(size_t seg_idx, bool bypass_cache = false);
+    void translateAllRemainingSegments();
+    void translateSourceSelection();
     void maybeLoadNextSegmentOnScroll();
     void handleSourceScrollChanged();
     void renderSegmentedResult();
+    void rebuildResultDocument();
+    void updateSegmentInResultDoc(size_t seg_idx);
+    void applyResultScrollPosition(bool stick_to_bottom, int prev_scroll);
+    void updateResultStatusAndButtons();
+    void refreshSegmentJumpCombo();
+    void scrollToSegment(size_t seg_idx);
+    void onResultTextEdited();
     int firstUntranslatedSegmentIndex() const;
     void retranslateNow();
     void setRetryHighlight(bool highlight);
@@ -127,6 +145,7 @@ private:
     void updateSourceCountLabel(const QString &text);
     void applyPinnedState(bool pinned, bool persist);
     void applyResultOnlyState(bool result_only, bool persist, bool adjust_size);
+    void applyRenderMarkdownState(bool enabled, bool persist);
     void adjustFontScale(int new_scale, bool persist);
     void saveConfigFromSettings(const ShadowConfig &cfg);
     void notifyFcitxReload();
@@ -173,6 +192,7 @@ private:
     QComboBox *preset_combo_ = nullptr;
     QToolButton *read_clip_btn_ = nullptr;
     QToolButton *watch_clip_btn_ = nullptr;
+    QToolButton *render_markdown_btn_ = nullptr;
     QToolButton *result_only_btn_ = nullptr;
     QToolButton *pin_btn_ = nullptr;
     QToolButton *settings_btn_ = nullptr;
@@ -182,12 +202,15 @@ private:
     QPlainTextEdit *source_edit_ = nullptr;
     QLabel *dir_badge_ = nullptr;
     QLabel *segment_badge_ = nullptr;
+    QComboBox *segment_jump_combo_ = nullptr;
     QLabel *char_count_label_ = nullptr;
     QToolButton *clear_btn_ = nullptr;
+    QPushButton *translate_sel_btn_ = nullptr;
     QPushButton *next_seg_btn_ = nullptr;
+    QPushButton *translate_all_btn_ = nullptr;
     QPushButton *retranslate_btn_ = nullptr;
 
-    QPlainTextEdit *result_edit_ = nullptr;
+    QTextEdit *result_edit_ = nullptr;
     QLabel *status_label_ = nullptr;
     QPushButton *reverse_btn_ = nullptr;
     QPushButton *copy_btn_ = nullptr;
@@ -223,7 +246,13 @@ private:
     bool pinned_ = false;
     bool watch_clipboard_ = false;
     bool result_only_ = false;
+    bool render_markdown_ = true;
+    bool updating_result_doc_ = false;
+    bool programmatic_result_scroll_ = false;
+    bool result_stick_to_bottom_ = false;
+    bool updating_seg_combo_ = false;
     int font_scale_ = 100;
+    QString result_md_css_;
     bool updating_combos_ = false;
     bool last_translation_failed_ = false;
 

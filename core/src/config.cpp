@@ -652,6 +652,8 @@ bool ConfigManager::parseToml(std::string_view content, ShadowConfig &out,
                 out.floating_pinned = val_bool;
             } else if (key == "result_only" && parseBool(val_raw, val_bool)) {
                 out.floating_result_only = val_bool;
+            } else if (key == "render_markdown" && parseBool(val_raw, val_bool)) {
+                out.floating_render_markdown = val_bool;
             } else if (key == "font_scale" && parseInt(val_raw, val_int)) {
                 out.floating_font_scale = std::clamp(val_int, 80, 160);
             } else if (key == "segment_max_chars" && parseInt(val_raw, val_int)) {
@@ -663,6 +665,12 @@ bool ConfigManager::parseToml(std::string_view content, ShadowConfig &out,
                     out.hymt_variant = "custom";
                 } else if (val_str == "2bit" || val_str == "1.25bit") {
                     out.hymt_variant = "2bit";
+                }
+            } else if (key == "engine_mode" && parseTomlValueString(val_raw, val_str)) {
+                if (val_str == "dedicated") {
+                    out.hymt_engine_mode = "dedicated";
+                } else if (val_str == "general") {
+                    out.hymt_engine_mode = "general";
                 }
             } else if (key == "backend" && parseTomlValueString(val_raw, val_str)) {
                 if (val_str == "auto" || val_str == "vulkan" || val_str == "cpu") {
@@ -680,6 +688,9 @@ bool ConfigManager::parseToml(std::string_view content, ShadowConfig &out,
                 }
             } else if (key == "server_path" && parseTomlValueString(val_raw, val_str)) {
                 out.hymt_server_path = val_str;
+            } else if (key == "dedicated_engine_path" &&
+                       parseTomlValueString(val_raw, val_str)) {
+                out.hymt_dedicated_engine_path = val_str;
             } else if (key == "model_125bit_path" && parseTomlValueString(val_raw, val_str)) {
                 out.hymt_model_125bit_path = val_str;
             } else if (key == "model_2bit_path" && parseTomlValueString(val_raw, val_str)) {
@@ -688,6 +699,8 @@ bool ConfigManager::parseToml(std::string_view content, ShadowConfig &out,
                 out.hymt_custom_model_path = val_str;
             } else if (key == "auto_start" && parseBool(val_raw, val_bool)) {
                 out.hymt_auto_start = val_bool;
+            } else if (key == "allow_api_wake" && parseBool(val_raw, val_bool)) {
+                out.hymt_allow_api_wake = val_bool;
             }
         } else if (current_section.rfind("presets.", 0) == 0) {
             std::string id = current_section.substr(8);
@@ -808,6 +821,8 @@ std::string ConfigManager::serializeToml(const ShadowConfig &cfg) {
     out << "pinned = " << (cfg.floating_pinned ? "true" : "false") << "\n";
     out << "result_only = " << (cfg.floating_result_only ? "true" : "false")
         << "\n";
+    out << "render_markdown = "
+        << (cfg.floating_render_markdown ? "true" : "false") << "\n";
     out << "font_scale = " << std::clamp(cfg.floating_font_scale, 80, 160)
         << "\n";
     out << "segment_max_chars = "
@@ -815,12 +830,17 @@ std::string ConfigManager::serializeToml(const ShadowConfig &cfg) {
 
     out << "[hymt]\n";
     out << "variant = \"" << escapeTomlString(cfg.hymt_variant) << "\"\n";
+    out << "engine_mode = \"" << escapeTomlString(cfg.hymt_engine_mode) << "\"\n";
     out << "backend = \"" << escapeTomlString(cfg.hymt_backend) << "\"\n";
     out << "port = " << std::clamp(cfg.hymt_port, 1024, 65535) << "\n";
     out << "threads = " << std::clamp(cfg.hymt_threads, 0, 256) << "\n";
     out << "idle_unload_sec = " << std::clamp(cfg.hymt_idle_unload_sec, 0, 86400) << "\n";
     out << "mirror = \"" << escapeTomlString(cfg.hymt_mirror) << "\"\n";
     out << "server_path = \"" << escapeTomlString(cfg.hymt_server_path) << "\"\n";
+    if (!cfg.hymt_dedicated_engine_path.empty()) {
+        out << "dedicated_engine_path = \""
+            << escapeTomlString(cfg.hymt_dedicated_engine_path) << "\"\n";
+    }
     if (!cfg.hymt_model_125bit_path.empty()) {
         out << "model_125bit_path = \""
             << escapeTomlString(cfg.hymt_model_125bit_path) << "\"\n";
@@ -830,6 +850,7 @@ std::string ConfigManager::serializeToml(const ShadowConfig &cfg) {
     out << "custom_model_path = \"" << escapeTomlString(cfg.hymt_custom_model_path)
         << "\"\n";
     out << "auto_start = " << (cfg.hymt_auto_start ? "true" : "false") << "\n";
+    out << "allow_api_wake = " << (cfg.hymt_allow_api_wake ? "true" : "false") << "\n";
 
     for (const auto &p : cfg.presets) {
         out << "\n[presets." << p.id << "]\n";

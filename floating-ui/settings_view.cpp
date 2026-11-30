@@ -483,12 +483,16 @@ QWidget *SettingsView::buildGeneralTab() {
         new QCheckBox("默认保持悬浮窗置顶钉住", fl_group);
     floating_result_only_check_ = new QCheckBox(
         "仅译文模式（隐藏原文框，配合剪贴板联动更省空间）", fl_group);
+    floating_render_markdown_check_ = new QCheckBox(
+        "译文支持 Markdown 渲染并保护代码块/链接（可在弹窗随时切换原文编辑）",
+        fl_group);
     fl_lay->addWidget(floating_enabled_check_);
     fl_lay->addWidget(floating_autoread_check_);
     fl_lay->addWidget(floating_watch_check_);
     fl_lay->addWidget(floating_orb_check_);
     fl_lay->addWidget(floating_pinned_check_);
     fl_lay->addWidget(floating_result_only_check_);
+    fl_lay->addWidget(floating_render_markdown_check_);
 
     auto *fl_opts_form = new QFormLayout();
     fl_opts_form->setContentsMargins(0, 4, 0, 0);
@@ -1079,6 +1083,8 @@ void SettingsView::loadGeneralFields() {
     floating_orb_check_->setChecked(working_config_.floating_show_orb);
     floating_pinned_check_->setChecked(working_config_.floating_pinned);
     floating_result_only_check_->setChecked(working_config_.floating_result_only);
+    floating_render_markdown_check_->setChecked(
+        working_config_.floating_render_markdown);
     floating_font_scale_spin_->setValue(
         std::clamp(working_config_.floating_font_scale, 80, 160));
     floating_segment_chars_spin_->setValue(
@@ -1474,6 +1480,7 @@ ShadowConfig SettingsView::collectConfig() const {
     cfg.floating_show_orb = floating_orb_check_->isChecked();
     cfg.floating_pinned = floating_pinned_check_->isChecked();
     cfg.floating_result_only = floating_result_only_check_->isChecked();
+    cfg.floating_render_markdown = floating_render_markdown_check_->isChecked();
     cfg.floating_font_scale = floating_font_scale_spin_->value();
     cfg.floating_segment_chars = floating_segment_chars_spin_->value();
 
@@ -1739,6 +1746,16 @@ QWidget *SettingsView::buildTyModelTab() {
     auto *s_form = new QFormLayout();
     s_form->setSpacing(6);
     s_form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    ty_engine_mode_combo_ = new QComboBox(svc_group);
+    ty_engine_mode_combo_->addItem("通用引擎 (llama-server · Vulkan / CPU 默认)", "general");
+    ty_engine_mode_combo_->addItem("专用算子引擎 (shadowbar-hy-engine · 2bit CPU 实验)", "dedicated");
+    ty_engine_mode_combo_->setToolTip(
+        "默认使用支持 Vulkan GPU 与通用 GGUF 的 llama-server；"
+        "若选择专用算子引擎，需已编译/安装 shadowbar-hy-engine（2bit 模型 CPU AVX-512 专用优化）");
+    connect(ty_engine_mode_combo_, &QComboBox::currentIndexChanged, this,
+            &SettingsView::refreshTyFileStatus);
+    s_form->addRow("推理引擎:", ty_engine_mode_combo_);
+
     auto *server_row = make_browse_row(
         ty_server_path_edit_,
         defaultTyServerInstallPath(),
@@ -1775,11 +1792,16 @@ QWidget *SettingsView::buildTyModelTab() {
     ty_threads_spin_->setSuffix(" 线程");
 
     ty_auto_start_check_ = new QCheckBox("选用本地混元 Hy-MT2 预设时自动按需启停", svc_group);
+    ty_allow_api_wake_check_ = new QCheckBox("允许 API 唤醒", svc_group);
+    ty_allow_api_wake_check_->setToolTip(
+        "开启后，即使模型空闲休眠卸载，仍会在本地端口保留轻量 API 唤醒网关；\n"
+        "外部或输入法请求 /v1/chat/completions、/wake 或 D-Bus WakeTy 时自动拉起并透明转发");
     rt_row->addWidget(new QLabel("端口:", svc_group));
     rt_row->addWidget(ty_port_spin_);
     rt_row->addWidget(new QLabel("线程:", svc_group));
     rt_row->addWidget(ty_threads_spin_);
     rt_row->addWidget(ty_auto_start_check_, 1);
+    rt_row->addWidget(ty_allow_api_wake_check_);
     s_form->addRow("运行参数:", rt_row);
 
     auto *bk_row = new QHBoxLayout();
@@ -1961,6 +1983,9 @@ void SettingsView::loadTyFields() {
         ty_mirror_combo_,
         working_config_.hymt_mirror == "hf-mirror" ? "hf-mirror" : "huggingface");
     selectComboByData(
+        ty_engine_mode_combo_,
+        normalizeTyEngineMode(QString::fromStdString(working_config_.hymt_engine_mode)));
+    selectComboByData(
         ty_backend_combo_,
         normalizeTyBackend(QString::fromStdString(working_config_.hymt_backend)));
     ty_port_spin_->setValue(std::clamp(working_config_.hymt_port, 1024, 65535));
@@ -1976,6 +2001,9 @@ void SettingsView::loadTyFields() {
         ty_mgr_->setIdleUnloadSeconds(working_config_.hymt_idle_unload_sec);
     }
     ty_auto_start_check_->setChecked(working_config_.hymt_auto_start);
+    if (ty_allow_api_wake_check_) {
+        ty_allow_api_wake_check_->setChecked(working_config_.hymt_allow_api_wake);
+    }
 
     ty_server_path_edit_->setText(
         QString::fromStdString(working_config_.hymt_server_path));
@@ -1993,6 +2021,10 @@ void SettingsView::collectTyFields(ShadowConfig &cfg) const {
         return;
     }
     cfg.hymt_variant = selectedTyVariant().toStdString();
+    if (ty_engine_mode_combo_) {
+        cfg.hymt_engine_mode =
+            ty_engine_mode_combo_->currentData().toString().toStdString();
+    }
     cfg.hymt_backend =
         ty_backend_combo_->currentData().toString().toStdString();
     cfg.hymt_port = ty_port_spin_->value();
@@ -2004,6 +2036,9 @@ void SettingsView::collectTyFields(ShadowConfig &cfg) const {
     cfg.hymt_mirror =
         ty_mirror_combo_->currentData().toString().toStdString();
     cfg.hymt_auto_start = ty_auto_start_check_->isChecked();
+    if (ty_allow_api_wake_check_) {
+        cfg.hymt_allow_api_wake = ty_allow_api_wake_check_->isChecked();
+    }
     cfg.hymt_server_path = ty_server_path_edit_->text().trimmed().toStdString();
     cfg.hymt_model_2bit_path = ty_model_2_edit_->text().trimmed().toStdString();
     cfg.hymt_custom_model_path =
@@ -2038,10 +2073,23 @@ void SettingsView::refreshTyFileStatus() {
 
     const QString bin = resolvedTyServerBinary(cfg);
     const QFileInfo bfi(bin);
-    const QString bin_status =
+    QString bin_status =
         (bfi.exists() && bfi.isExecutable())
             ? QString("✓ llama-server: %1").arg(bin)
             : QString("⚠ 未检测到 llama-server (%1，可点下方「⬇ 下载引擎」或 scripts/build_llama_server.sh)").arg(bin);
+
+    const QString ded_bin = resolvedDedicatedEngineBinary(cfg);
+    const QFileInfo dfi(ded_bin);
+    const bool use_ded = shouldUseDedicatedEngine(cfg, selectedTyVariant());
+    if (ty_backend_combo_) {
+        ty_backend_combo_->setEnabled(!use_ded);
+    }
+    if (use_ded || (dfi.exists() && dfi.isExecutable())) {
+        bin_status += QLatin1Char('\n') +
+                      ((dfi.exists() && dfi.isExecutable())
+                           ? QString("✓ 专用引擎: %1").arg(ded_bin)
+                           : QString("⚠ 未检测到专用引擎 (%1，请运行 scripts/install_user.sh --with-dedicated-engine)").arg(ded_bin));
+    }
 
     QString model_line = fmt_model("Hy-MT2-1.8B 2bit", QStringLiteral("2bit"));
     if (selectedTyVariant() == QLatin1String("custom")) {
@@ -2140,10 +2188,11 @@ void SettingsView::onTyStartStopClicked(bool start) {
     const ShadowConfig cfg = currentTyEffectiveConfig();
     ty_mgr_->setIdleUnloadSeconds(cfg.hymt_idle_unload_sec);
     const QString variant = selectedTyVariant();
-    const QString bin = resolvedTyServerBinary(cfg);
+    const QString bin = resolvedTyRuntimeBinary(cfg, variant);
+    const QString backend = resolvedTyRuntimeBackend(cfg, variant);
     const QString model_path = resolvedTyModelPath(cfg, variant);
     ty_mgr_->startServer(bin, variant, model_path, cfg.hymt_port, cfg.hymt_threads,
-                         QString::fromStdString(cfg.hymt_backend));
+                         backend);
     refreshTyServiceStatus();
 }
 
@@ -2188,18 +2237,17 @@ void SettingsView::onTyTrialTranslate() {
     ty_mgr_->setIdleUnloadSeconds(cfg.hymt_idle_unload_sec);
     const QString variant = selectedTyVariant();
     const QString model_path = resolvedTyModelPath(cfg, variant);
-    const QString bin_path = resolvedTyServerBinary(cfg);
+    const QString bin_path = resolvedTyRuntimeBinary(cfg, variant);
+    const QString backend = resolvedTyRuntimeBackend(cfg, variant);
 
     if (ty_trial_output_) {
         ty_trial_output_->clear();
     }
 
     if (ty_mgr_ &&
-        !ty_mgr_->isReadyFor(variant, model_path, cfg.hymt_port,
-                             QString::fromStdString(cfg.hymt_backend))) {
+        !ty_mgr_->isReadyFor(variant, model_path, cfg.hymt_port, backend)) {
         if (!ty_mgr_->startServer(bin_path, variant, model_path, cfg.hymt_port,
-                                  cfg.hymt_threads,
-                                  QString::fromStdString(cfg.hymt_backend))) {
+                                  cfg.hymt_threads, backend)) {
             if (ty_trial_status_) {
                 ty_trial_status_->setText(
                     QString("⚠ %1").arg(ty_mgr_->statusMessage()));

@@ -1,6 +1,8 @@
 #include "clipboard_monitor.hpp"
 #include "hotkey_util.hpp"
+#include "shadowbar/translator.hpp"
 #include "theme_util.hpp"
+#include "ty_api_wake_proxy.hpp"
 #include "ty_model_helpers.hpp"
 #include "zh_env_fixer.hpp"
 
@@ -15,8 +17,15 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <iostream>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
@@ -60,9 +69,36 @@ int main(int argc, char **argv) {
     assert(normalizeTyBackend("Vulkan") == "vulkan");
     assert(normalizeTyBackend("cpu") == "cpu");
     assert(normalizeTyBackend("weird") == "auto");
+    assert(normalizeTyEngineMode("general") == "general");
+    assert(normalizeTyEngineMode("DEDICATED") == "dedicated");
+    assert(normalizeTyEngineMode("unknown") == "general");
+    assert(normalizeTyRuntimeBackend("dedicated") == "dedicated");
+    assert(normalizeTyRuntimeBackend("vulkan") == "vulkan");
     assert(tyBackendGpuLayers("auto") == 99);
     assert(tyBackendGpuLayers("vulkan") == 99);
     assert(tyBackendGpuLayers("cpu") == 0);
+
+    shadowbar::ShadowConfig mode_cfg;
+    mode_cfg.hymt_engine_mode = "general";
+    mode_cfg.hymt_server_path = "/tmp/gen-llama-server";
+    mode_cfg.hymt_dedicated_engine_path = "/tmp/ded-hy-engine";
+    assert(!shouldUseDedicatedEngine(mode_cfg, "2bit"));
+    assert(resolvedTyRuntimeBinary(mode_cfg, "2bit") == "/tmp/gen-llama-server");
+    assert(resolvedTyRuntimeBackend(mode_cfg, "2bit") == "auto");
+
+    mode_cfg.hymt_engine_mode = "dedicated";
+    assert(shouldUseDedicatedEngine(mode_cfg, "2bit"));
+    assert(!shouldUseDedicatedEngine(mode_cfg, "custom"));
+    assert(resolvedTyRuntimeBinary(mode_cfg, "2bit") == "/tmp/ded-hy-engine");
+    assert(resolvedTyRuntimeBackend(mode_cfg, "2bit") == "dedicated");
+    assert(resolvedTyRuntimeBinary(mode_cfg, "custom") == "/tmp/gen-llama-server");
+    assert(resolvedTyRuntimeBackend(mode_cfg, "custom") == "auto");
+    assert(defaultDedicatedEngineInstallPath().endsWith("/bin/shadowbar-hy-engine"));
+
+    const QStringList ded_args =
+        buildDedicatedEngineArgs("/tmp/m.gguf", 18081, 8, 4096);
+    assert(ded_args == QStringList({"--serve", "/tmp/m.gguf", "--port", "18081",
+                                    "--ctx", "4096", "--threads", "8"}));
 
     const QStringList args_vk = buildTyServerArgs("/tmp/m.gguf", 18081, 0, 2048, 99);
     assert(args_vk.contains("-ngl"));
@@ -403,6 +439,166 @@ int main(int argc, char **argv) {
         assert(light_t.popup_hover.alpha() == 255);
         // Bright yellow accent automatically selects dark readable ink.
         assert(light_t.accent_text.lightness() < 80);
+    }
+
+    // API wake gateway tests: non-waking probes, wake-on-API-request, and SSE streaming proxy
+    {
+        const int proxy_port = TyApiWakeProxy::pickFreeLoopbackPort();
+        const int backend_port = TyApiWakeProxy::pickFreeLoopbackPort();
+        assert(proxy_port > 0 && backend_port > 0 && proxy_port != backend_port);
+
+        // Start mock backend server thread (accepts up to 2 requests: /v1/chat/completions & /health)
+        std::atomic<bool> backend_stop{false};
+        int backend_listen = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(backend_listen >= 0);
+        int yes = 1;
+        ::setsockopt(backend_listen, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        sockaddr_in baddr{};
+        baddr.sin_family = AF_INET;
+        baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        baddr.sin_port = htons(static_cast<uint16_t>(backend_port));
+        assert(::bind(backend_listen, reinterpret_cast<sockaddr *>(&baddr),
+                      sizeof(baddr)) == 0);
+        assert(::listen(backend_listen, 16) == 0);
+
+        std::thread backend_thread([&]() {
+            while (!backend_stop.load()) {
+                int cli = ::accept(backend_listen, nullptr, nullptr);
+                if (cli < 0) {
+                    break;
+                }
+                char buf[4096];
+                std::string raw;
+                while (raw.find("\r\n\r\n") == std::string::npos) {
+                    ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    raw.append(buf, static_cast<size_t>(n));
+                }
+                std::string body_out;
+                std::string ctype = "application/json";
+                if (raw.rfind("GET /health", 0) == 0) {
+                    body_out = R"({"status":"ok"})";
+                } else if (raw.rfind("POST /v1/chat/completions", 0) == 0) {
+                    ctype = "text/event-stream";
+                    body_out =
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Awake \"}}]}\n\n"
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"API\"}}]}\n\n"
+                        "data: [DONE]\n\n";
+                } else {
+                    body_out = R"({"ok":true})";
+                }
+                std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: " + ctype +
+                    "\r\nContent-Length: " + std::to_string(body_out.size()) +
+                    "\r\nConnection: close\r\n\r\n" + body_out;
+                ::send(cli, resp.data(), resp.size(), MSG_NOSIGNAL);
+                ::close(cli);
+            }
+        });
+
+        TyApiWakeProxy proxy;
+        std::atomic<int> wake_calls{0};
+        std::atomic<int> activity_events{0};
+        assert(proxy.start(
+            proxy_port,
+            [&]() {
+                ++wake_calls;
+                std::thread([&]() {
+                    proxy.updateBackendState({
+                        .status = TyProxyBackendState::Status::Waking,
+                        .backend_port = backend_port,
+                        .model_id = "hy-mt2-1.8b-2bit",
+                    });
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                    proxy.updateBackendState({
+                        .status = TyProxyBackendState::Status::Ready,
+                        .backend_port = backend_port,
+                        .model_id = "hy-mt2-1.8b-2bit",
+                    });
+                }).detach();
+            },
+            [&](bool, bool) { ++activity_events; }));
+
+        std::atomic<bool> cancel{false};
+        // 1) /health while sleeping -> 503 without waking
+        {
+            shadowbar::HttpRequest req;
+            req.method = "GET";
+            req.url = "http://127.0.0.1:" + std::to_string(proxy_port) + "/health";
+            req.timeout_ms = 2000;
+            const auto r = shadowbar::curlHttpTransport(req, cancel, {});
+            assert(r.status_code == 503);
+            assert(r.body.find("sleeping") != std::string::npos);
+            assert(wake_calls.load() == 0);
+        }
+
+        // 2) /slots & /v1/models while sleeping -> 200 without waking
+        {
+            shadowbar::HttpRequest req;
+            req.method = "GET";
+            req.url = "http://127.0.0.1:" + std::to_string(proxy_port) + "/v1/models";
+            req.timeout_ms = 2000;
+            const auto r = shadowbar::curlHttpTransport(req, cancel, {});
+            assert(r.status_code == 200);
+            assert(r.body.find("hy-mt2-1.8b-2bit") != std::string::npos);
+            assert(wake_calls.load() == 0);
+        }
+
+        // 3) POST /v1/chat/completions while sleeping -> triggers wake and streams SSE response
+        {
+            shadowbar::HttpRequest req;
+            req.method = "POST";
+            req.url = "http://127.0.0.1:" + std::to_string(proxy_port) +
+                      "/v1/chat/completions";
+            req.headers = {{"Content-Type", "application/json"}};
+            req.body = R"({"model":"hy-mt2-1.8b-2bit","stream":true,"messages":[{"role":"user","content":"hi"}]})";
+            req.timeout_ms = 5000;
+            std::string streamed;
+            const auto r = shadowbar::curlHttpTransport(
+                req, cancel,
+                [&](std::string_view chunk) { streamed.append(chunk); });
+            assert(r.status_code == 200);
+            assert(wake_calls.load() == 1);
+            assert(streamed.find("Awake ") != std::string::npos);
+            assert(streamed.find("[DONE]") != std::string::npos);
+            assert(activity_events.load() >= 2);
+            assert(proxy.lastActivityAgeMs() >= 0);
+            assert(proxy.activeRequestCount() == 0);
+        }
+
+        // 4) Go back to sleep, then wake via explicit POST /wake
+        proxy.updateBackendState({
+            .status = TyProxyBackendState::Status::Sleeping,
+            .backend_port = 0,
+            .model_id = "hy-mt2-1.8b-2bit",
+        });
+        {
+            shadowbar::HttpRequest req;
+            req.method = "POST";
+            req.url = "http://127.0.0.1:" + std::to_string(proxy_port) + "/wake";
+            req.timeout_ms = 5000;
+            const auto r = shadowbar::curlHttpTransport(req, cancel, {});
+            assert(r.status_code == 200);
+            assert(r.body.find("awake") != std::string::npos);
+            assert(wake_calls.load() == 2);
+        }
+
+        // 5) /health when awake relays 200 from backend
+        {
+            shadowbar::HttpRequest req;
+            req.method = "GET";
+            req.url = "http://127.0.0.1:" + std::to_string(proxy_port) + "/health";
+            req.timeout_ms = 2000;
+            const auto r = shadowbar::curlHttpTransport(req, cancel, {});
+            assert(r.status_code == 200);
+            assert(r.body.find("ok") != std::string::npos);
+        }
+
+        proxy.stop();
+        backend_stop.store(true);
+        ::shutdown(backend_listen, SHUT_RDWR);
+        ::close(backend_listen);
+        backend_thread.join();
     }
 
     std::cout << "All floating UI helper tests passed!\n";

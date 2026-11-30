@@ -76,6 +76,27 @@ TranslationResult translateSingleUnit(
 /// Strips `<think>...</think>` blocks emitted by reasoning models.
 std::string stripReasoningTags(std::string_view raw);
 
+/// Protected Markdown representation where code blocks, inline code, and link URLs are masked
+/// behind `@@SB<idx>@@` placeholders so translators preserve code/URLs verbatim.
+struct ProtectedMarkdownText {
+    std::string masked_text;
+    std::vector<std::string> placeholders;
+    bool has_markdown = false;
+};
+
+/// Masks Markdown fenced code blocks, inline code spans, link/image URL targets, and autolinks.
+ProtectedMarkdownText protectMarkdownForTranslation(std::string_view input);
+
+/// Restores `@@SB<idx>@@` placeholders (including whitespace-padded variants) from `placeholders`.
+std::string restoreMarkdownPlaceholders(std::string_view text,
+                                        const std::vector<std::string> &placeholders);
+
+/// Estimates an appropriate `max_tokens` output budget for translating `source_text`
+/// into `target_lang` while fitting inside `ctx_limit`.
+int estimateTranslationMaxTokens(std::string_view source_text,
+                                 std::string_view target_lang,
+                                 int ctx_limit = 4096);
+
 /// Background translation worker with debounce, clause locking, LRU cache, and cancel-in-flight.
 class AsyncTranslationEngine {
 public:

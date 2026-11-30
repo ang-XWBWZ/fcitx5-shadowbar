@@ -9,6 +9,7 @@ add_executable(shadowbar-float
     clipboard_monitor.cpp
     floating_orb.cpp
     ty_model_helpers.cpp
+    ty_api_wake_proxy.cpp
     ty_model_manager.cpp
     zh_env_fixer.cpp
     settings_view.cpp

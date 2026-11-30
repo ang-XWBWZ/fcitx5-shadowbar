@@ -7,11 +7,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QStandardPaths>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <limits>
 
 namespace shadowbar::floating_ui {
@@ -57,6 +59,9 @@ TyModelManager::~TyModelManager() {
 
 void TyModelManager::shutdown() {
     shutting_down_.store(true, std::memory_order_release);
+    if (wake_proxy_) {
+        wake_proxy_->stop();
+    }
     if (health_timer_) {
         health_timer_->stop();
     }
@@ -108,7 +113,7 @@ bool TyModelManager::isReadyFor(const QString &variant,
         return false;
     }
     if (!backend_mode.trimmed().isEmpty() &&
-        active_backend_mode_ != normalizeTyBackend(backend_mode)) {
+        active_backend_mode_ != normalizeTyRuntimeBackend(backend_mode)) {
         return false;
     }
     const QString norm_v = normalizeTyVariant(variant);
@@ -126,7 +131,185 @@ bool TyModelManager::isReadyFor(const QString &variant,
 void TyModelManager::setState(ServerState next, const QString &msg) {
     state_ = next;
     status_message_ = msg;
+    syncProxyState();
     emit stateChanged(next, msg);
+}
+
+void TyModelManager::syncProxyState() {
+    if (!wake_proxy_) {
+        return;
+    }
+    TyProxyBackendState ps;
+    ps.backend_port = active_backend_port_;
+    if (!active_variant_.isEmpty()) {
+        ps.model_id = tyModelSpec(active_variant_).model_name.toStdString();
+    } else if (!api_wake_model_id_.isEmpty()) {
+        ps.model_id = api_wake_model_id_.toStdString();
+    }
+    switch (state_) {
+    case ServerState::Running:
+        ps.status = TyProxyBackendState::Status::Ready;
+        break;
+    case ServerState::Starting:
+        ps.status = TyProxyBackendState::Status::Waking;
+        break;
+    case ServerState::ExternalRunning:
+        ps.status = TyProxyBackendState::Status::Ready;
+        ps.backend_port = active_port_;
+        break;
+    case ServerState::Error:
+        ps.status = TyProxyBackendState::Status::Error;
+        ps.error_message = status_message_.toStdString();
+        break;
+    case ServerState::Stopped:
+    default:
+        ps.status = TyProxyBackendState::Status::Sleeping;
+        break;
+    }
+    wake_proxy_->updateBackendState(ps);
+}
+
+bool TyModelManager::isApiWakeListening() const {
+    return wake_proxy_ && wake_proxy_->isListening();
+}
+
+int TyModelManager::activeRequests() const {
+    return active_requests_ +
+           (wake_proxy_ ? wake_proxy_->activeRequestCount() : 0);
+}
+
+void TyModelManager::configureApiWake(bool enabled,
+                                      int port,
+                                      const QString &model_id,
+                                      WakeCallback wake_cb) {
+    const int clamped_port = std::clamp(port, 1024, 65535);
+    api_wake_enabled_ = enabled;
+    api_wake_cb_ = std::move(wake_cb);
+    if (!model_id.trimmed().isEmpty()) {
+        api_wake_model_id_ = model_id.trimmed();
+    }
+
+    const bool port_changed = (active_port_ != clamped_port);
+    if (port_changed) {
+        if (wake_proxy_) {
+            wake_proxy_->stop();
+        }
+        active_port_ = clamped_port;
+    }
+
+    if (shutting_down_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto bind_proxy = [this]() -> bool {
+        if (!wake_proxy_) {
+            wake_proxy_ = std::make_unique<TyApiWakeProxy>();
+        }
+        QPointer<TyModelManager> self(this);
+        auto on_wake = [self]() {
+            if (!self) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                self.data(),
+                [self]() {
+                    if (self && !self->shutting_down_.load(std::memory_order_acquire) &&
+                        self->api_wake_cb_) {
+                        self->api_wake_cb_();
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        auto on_activity = [self](bool, bool finished) {
+            if (!self) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                self.data(),
+                [self, finished]() {
+                    if (!self || self->shutting_down_.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    self->markActivity();
+                    if (finished) {
+                        self->scheduleIdleUnloadTimer();
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        return wake_proxy_->start(active_port_, std::move(on_wake),
+                                  std::move(on_activity));
+    };
+
+    if (api_wake_enabled_) {
+        const bool need_restart_for_proxy =
+            isManagedProcessRunning() &&
+            (active_backend_port_ == active_port_ || port_changed) &&
+            activeRequests() == 0;
+        const QString saved_bin = active_binary_path_;
+        const QString saved_var = active_variant_;
+        const QString saved_mdl = active_model_path_;
+        const QString saved_bk = active_backend_mode_;
+        const int saved_thr = active_threads_;
+
+        if (need_restart_for_proxy) {
+            stopServerProcessOnly();
+            setState(ServerState::Stopped, QStringLiteral("正在切换至 API 唤醒代理..."));
+        }
+
+        if (!isApiWakeListening() ||
+            wake_proxy_->listenPort() != active_port_) {
+            if (bind_proxy()) {
+                appendLog(QStringLiteral("[ty] API 唤醒待命网关已监听 127.0.0.1:%1")
+                              .arg(active_port_));
+                syncProxyState();
+                if (state_ == ServerState::Stopped &&
+                    (status_message_ == QLatin1String("未运行") ||
+                     need_restart_for_proxy)) {
+                    setState(ServerState::Stopped,
+                             QStringLiteral("待命休眠 · API 唤醒已就绪 @ 127.0.0.1:%1")
+                                 .arg(active_port_));
+                }
+            } else if (!isManagedProcessRunning() &&
+                       wake_proxy_->lastErrno() == EADDRINUSE) {
+                probeHealthOnce(active_port_);
+            }
+        } else {
+            syncProxyState();
+        }
+
+        if (need_restart_for_proxy && !saved_bin.isEmpty() && !saved_mdl.isEmpty()) {
+            startServer(saved_bin, saved_var, saved_mdl, active_port_, saved_thr,
+                        saved_bk);
+        }
+        return;
+    }
+
+    if (wake_proxy_) {
+        const bool was_listening = wake_proxy_->isListening();
+        wake_proxy_->stop();
+        if (was_listening) {
+            appendLog(QStringLiteral("[ty] 已关闭 API 唤醒待命网关"));
+        }
+    }
+    if (isManagedProcessRunning() &&
+        (active_backend_port_ != active_port_ || port_changed) &&
+        activeRequests() == 0) {
+        const QString saved_bin = active_binary_path_;
+        const QString saved_var = active_variant_;
+        const QString saved_mdl = active_model_path_;
+        const QString saved_bk = active_backend_mode_;
+        const int saved_thr = active_threads_;
+        stopServerProcessOnly();
+        setState(ServerState::Stopped, QStringLiteral("未运行"));
+        if (!saved_bin.isEmpty() && !saved_mdl.isEmpty()) {
+            startServer(saved_bin, saved_var, saved_mdl, active_port_, saved_thr,
+                        saved_bk);
+        }
+    } else if (state_ == ServerState::Stopped &&
+               status_message_.contains(QLatin1String("API 唤醒"))) {
+        setState(ServerState::Stopped, QStringLiteral("未运行"));
+    }
 }
 
 void TyModelManager::appendLog(const QString &line) {
@@ -148,7 +331,8 @@ bool TyModelManager::startServer(const QString &binary_path,
                                  int threads,
                                  const QString &backend_mode) {
     const QString norm_variant = normalizeTyVariant(variant);
-    const QString norm_backend = normalizeTyBackend(backend_mode);
+    const QString norm_backend = normalizeTyRuntimeBackend(backend_mode);
+    const bool is_dedicated = (norm_backend == QLatin1String("dedicated"));
     const int clamped_port = std::clamp(port, 1024, 65535);
     const int clamped_threads = std::clamp(threads, 0, 256);
 
@@ -156,7 +340,10 @@ bool TyModelManager::startServer(const QString &binary_path,
     if (binary_path.trimmed().isEmpty() || !bin_info.exists() ||
         !bin_info.isExecutable()) {
         setState(ServerState::Error,
-                 QStringLiteral("未找到可执行 llama-server: %1").arg(binary_path));
+                 QStringLiteral("未找到可执行 %1: %2")
+                     .arg(is_dedicated ? QStringLiteral("shadowbar-hy-engine")
+                                       : QStringLiteral("llama-server"),
+                          binary_path));
         return false;
     }
     const QFileInfo model_info(model_path.trimmed());
@@ -180,7 +367,12 @@ bool TyModelManager::startServer(const QString &binary_path,
         return true;
     }
 
-    stopServer();
+    if (api_wake_enabled_ && !isApiWakeListening() && !isManagedProcessRunning()) {
+        configureApiWake(true, clamped_port, tyModelSpec(norm_variant).model_name,
+                         api_wake_cb_);
+    }
+
+    stopServerProcessOnly();
 
     active_variant_ = norm_variant;
     active_model_path_ = model_info.absoluteFilePath();
@@ -189,7 +381,8 @@ bool TyModelManager::startServer(const QString &binary_path,
     active_port_ = clamped_port;
     active_threads_ = clamped_threads;
     fallback_attempted_ = false;
-    spawnServerProcess(tyBackendGpuLayers(active_backend_mode_));
+    spawnServerProcess(is_dedicated ? 0
+                                    : tyBackendGpuLayers(active_backend_mode_));
     return true;
 }
 
@@ -282,9 +475,14 @@ void TyModelManager::spawnServerProcess(int gpu_layers) {
         }
     });
 
+    const bool is_dedicated =
+        (active_backend_mode_ == QLatin1String("dedicated"));
+    const QString eng_name = is_dedicated ? QStringLiteral("shadowbar-hy-engine")
+                                          : QStringLiteral("llama-server");
+
     connect(server_proc_,
             qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this](int exit_code, QProcess::ExitStatus exit_status) {
+            [this, eng_name](int exit_code, QProcess::ExitStatus exit_status) {
                 if (health_timer_) {
                     health_timer_->stop();
                 }
@@ -313,15 +511,15 @@ void TyModelManager::spawnServerProcess(int gpu_layers) {
                 }
                 const QString msg =
                     (exit_status == QProcess::CrashExit)
-                        ? QStringLiteral("llama-server 异常崩溃 (code %1)").arg(exit_code)
-                        : QStringLiteral("llama-server 已退出 (code %1)").arg(exit_code);
+                        ? QStringLiteral("%1 异常崩溃 (code %2)").arg(eng_name).arg(exit_code)
+                        : QStringLiteral("%1 已退出 (code %2)").arg(eng_name).arg(exit_code);
                 appendLog(QStringLiteral("[ty] ") + msg);
                 setState(exit_code == 0 ? ServerState::Stopped : ServerState::Error,
                          msg);
             });
 
     connect(server_proc_, &QProcess::errorOccurred, this,
-            [this](QProcess::ProcessError err) {
+            [this, eng_name](QProcess::ProcessError err) {
                 if (state_ == ServerState::Stopped) {
                     return;
                 }
@@ -332,22 +530,40 @@ void TyModelManager::spawnServerProcess(int gpu_layers) {
                     if (startup_timeout_timer_) {
                         startup_timeout_timer_->stop();
                     }
-                    const QString msg = QStringLiteral("无法启动 llama-server");
+                    const QString msg = QStringLiteral("无法启动 %1").arg(eng_name);
                     appendLog(QStringLiteral("[ty] ") + msg);
                     setState(ServerState::Error, msg);
                 }
             });
 
-    const QStringList args = buildTyServerArgs(
-        active_model_path_, active_port_, active_threads_, 2048,
-        active_gpu_layers_);
+    if (isApiWakeListening() && wake_proxy_->listenPort() == active_port_) {
+        const int free_port = TyApiWakeProxy::pickFreeLoopbackPort();
+        active_backend_port_ = (free_port > 0) ? free_port : active_port_;
+    } else {
+        active_backend_port_ = active_port_;
+    }
+
+    const QStringList args =
+        is_dedicated
+            ? buildDedicatedEngineArgs(active_model_path_, active_backend_port_,
+                                       active_threads_, 4096)
+            : buildTyServerArgs(active_model_path_, active_backend_port_,
+                                active_threads_, 4096, active_gpu_layers_);
     const QString mode_tag =
-        (active_gpu_layers_ > 0)
-            ? QStringLiteral("首选 Vulkan")
-            : (fallback_attempted_ ? QStringLiteral("CPU 回退")
-                                   : QStringLiteral("CPU"));
-    appendLog(QStringLiteral("[ty] 启动 (%1): %2 %3")
-                  .arg(mode_tag, active_binary_path_,
+        is_dedicated
+            ? QStringLiteral("专用算子引擎 CPU")
+            : ((active_gpu_layers_ > 0)
+                   ? QStringLiteral("首选 Vulkan")
+                   : (fallback_attempted_ ? QStringLiteral("CPU 回退")
+                                          : QStringLiteral("CPU")));
+    const QString port_note =
+        (active_backend_port_ == active_port_)
+            ? QString::number(active_port_)
+            : QStringLiteral("%1 <- 网关 %2")
+                  .arg(active_backend_port_)
+                  .arg(active_port_);
+    appendLog(QStringLiteral("[ty] 启动 (%1, %2): %3 %4")
+                  .arg(mode_tag, port_note, active_binary_path_,
                        args.join(QLatin1Char(' '))));
     setState(ServerState::Starting,
              QStringLiteral("正在加载 %1 模型 (%2 · %3)...")
@@ -404,10 +620,15 @@ void TyModelManager::stopServer() {
     const bool had_proc = (server_proc_ != nullptr);
     stopServerProcessOnly();
     if (had_proc) {
-        appendLog(QStringLiteral("[ty] 已停止本地 llama-server"));
+        appendLog(QStringLiteral("[ty] 已停止本地推理服务"));
     }
-    if (state_ != ServerState::Stopped) {
-        setState(ServerState::Stopped, QStringLiteral("未运行"));
+    const QString stopped_msg =
+        isApiWakeListening()
+            ? QStringLiteral("待命休眠 · API 唤醒已就绪 @ 127.0.0.1:%1")
+                  .arg(active_port_)
+            : QStringLiteral("未运行");
+    if (state_ != ServerState::Stopped || status_message_ != stopped_msg) {
+        setState(ServerState::Stopped, stopped_msg);
     }
 }
 
@@ -418,12 +639,23 @@ void TyModelManager::pollStartupHealth() {
         }
         return;
     }
-    enqueueProbe(ProbeKind::Health, probe_generation_, active_port_);
+    enqueueProbe(ProbeKind::Health, probe_generation_, active_backend_port_);
 }
 
 void TyModelManager::probeHealthOnce(int port) {
-    active_port_ = std::clamp(port, 1024, 65535);
-    enqueueProbe(ProbeKind::Health, probe_generation_, active_port_);
+    const int target_port = std::clamp(port, 1024, 65535);
+    if (isApiWakeListening() && target_port == wake_proxy_->listenPort()) {
+        if (isManagedProcessRunning()) {
+            enqueueProbe(ProbeKind::Health, probe_generation_, active_backend_port_);
+        } else {
+            setState(ServerState::Stopped,
+                     QStringLiteral("待命休眠 · API 唤醒已就绪 @ 127.0.0.1:%1")
+                         .arg(active_port_));
+        }
+        return;
+    }
+    active_port_ = target_port;
+    enqueueProbe(ProbeKind::Health, probe_generation_, target_port);
 }
 
 void TyModelManager::enqueueProbe(ProbeKind kind,
@@ -518,7 +750,14 @@ void TyModelManager::probeWorkerLoop() {
 void TyModelManager::handleHealthProbeResult(uint64_t generation,
                                              int port,
                                              bool healthy) {
-    if (generation != probe_generation_ || port != active_port_) {
+    if (generation != probe_generation_) {
+        return;
+    }
+    if (isManagedProcessRunning()) {
+        if (port != active_backend_port_) {
+            return;
+        }
+    } else if (port != active_port_) {
         return;
     }
     if (state_ == ServerState::Starting && isManagedProcessRunning()) {
@@ -548,6 +787,8 @@ void TyModelManager::handleHealthProbeResult(uint64_t generation,
                        active_backend_mode_ == QLatin1String("vulkan") &&
                        no_vulkan_seen_) {
                 backend_tag = QStringLiteral("Vulkan 不可用 · CPU");
+            } else if (active_backend_mode_ == QLatin1String("dedicated")) {
+                backend_tag = QStringLiteral("专用算子引擎 CPU");
             } else if (active_gpu_layers_ == 0 && fallback_attempted_) {
                 backend_tag = QStringLiteral("CPU 回退");
             } else if (active_gpu_layers_ == 0) {
@@ -589,7 +830,7 @@ void TyModelManager::setIdleUnloadSeconds(int seconds) {
         return;
     }
     if (state_ == ServerState::Running && isManagedProcessRunning() &&
-        active_requests_ == 0) {
+        activeRequests() == 0) {
         const qint64 elapsed_ms =
             last_activity_timer_.isValid() ? last_activity_timer_.elapsed() : 0;
         const qint64 threshold_ms =
@@ -602,7 +843,7 @@ void TyModelManager::setIdleUnloadSeconds(int seconds) {
 void TyModelManager::markActivity() {
     last_activity_timer_.restart();
     if (state_ == ServerState::Running && isManagedProcessRunning() &&
-        idle_unload_sec_ > 0 && active_requests_ == 0) {
+        idle_unload_sec_ > 0 && activeRequests() == 0) {
         scheduleIdleUnloadTimer();
     }
 }
@@ -627,7 +868,7 @@ void TyModelManager::scheduleIdleUnloadTimer(qint64 delay_ms) {
         return;
     }
     if (idle_unload_sec_ <= 0 || state_ != ServerState::Running ||
-        !isManagedProcessRunning() || active_requests_ > 0) {
+        !isManagedProcessRunning() || activeRequests() > 0) {
         idle_timer_->stop();
         return;
     }
@@ -640,14 +881,18 @@ void TyModelManager::scheduleIdleUnloadTimer(qint64 delay_ms) {
 
 void TyModelManager::onIdleTimerFired() {
     if (state_ != ServerState::Running || !isManagedProcessRunning() ||
-        idle_unload_sec_ <= 0 || active_requests_ > 0) {
+        idle_unload_sec_ <= 0 || activeRequests() > 0) {
         return;
     }
     const qint64 threshold_ms = static_cast<qint64>(idle_unload_sec_) * 1000LL;
     const qint64 local_elapsed =
         last_activity_timer_.isValid() ? last_activity_timer_.elapsed() : 0;
-    if (local_elapsed < threshold_ms) {
-        scheduleIdleUnloadTimer(threshold_ms - local_elapsed + 100);
+    const qint64 proxy_age_ms =
+        wake_proxy_ ? wake_proxy_->lastActivityAgeMs() : -1;
+    const qint64 effective_local_elapsed =
+        (proxy_age_ms >= 0) ? std::min(local_elapsed, proxy_age_ms) : local_elapsed;
+    if (effective_local_elapsed < threshold_ms) {
+        scheduleIdleUnloadTimer(threshold_ms - effective_local_elapsed + 100);
         return;
     }
     const qint64 ext_age_ms = readExternalHyMtActivityAgeMs();
@@ -655,15 +900,15 @@ void TyModelManager::onIdleTimerFired() {
         scheduleIdleUnloadTimer(threshold_ms - ext_age_ms + 500);
         return;
     }
-    enqueueProbe(ProbeKind::Slots, probe_generation_, active_port_);
+    enqueueProbe(ProbeKind::Slots, probe_generation_, active_backend_port_);
 }
 
 void TyModelManager::handleSlotsProbeResult(uint64_t generation,
                                             int port,
                                             bool busy) {
-    if (generation != probe_generation_ || port != active_port_ ||
+    if (generation != probe_generation_ || port != active_backend_port_ ||
         state_ != ServerState::Running || !isManagedProcessRunning() ||
-        idle_unload_sec_ <= 0 || active_requests_ > 0) {
+        idle_unload_sec_ <= 0 || activeRequests() > 0) {
         return;
     }
     if (busy) {
@@ -675,9 +920,13 @@ void TyModelManager::handleSlotsProbeResult(uint64_t generation,
     const qint64 threshold_ms = static_cast<qint64>(idle_unload_sec_) * 1000LL;
     const qint64 local_elapsed =
         last_activity_timer_.isValid() ? last_activity_timer_.elapsed() : 0;
+    const qint64 proxy_age_ms =
+        wake_proxy_ ? wake_proxy_->lastActivityAgeMs() : -1;
+    const qint64 effective_local_elapsed =
+        (proxy_age_ms >= 0) ? std::min(local_elapsed, proxy_age_ms) : local_elapsed;
     const qint64 ext_age_ms = readExternalHyMtActivityAgeMs();
     if (!shouldUnloadIdleTyModel(isManagedProcessRunning(), idle_unload_sec_,
-                                 local_elapsed, active_requests_) ||
+                                 effective_local_elapsed, activeRequests()) ||
         (ext_age_ms >= 0 && ext_age_ms < threshold_ms)) {
         scheduleIdleUnloadTimer();
         return;
@@ -696,7 +945,11 @@ void TyModelManager::unloadForIdle() {
                   .arg(mins)
                   .arg(variant));
     setState(ServerState::Stopped,
-             QStringLiteral("空闲已卸载 (%1 · 下次使用自动重装)").arg(variant));
+             isApiWakeListening()
+                 ? QStringLiteral("休眠中 (%1 · API/操作可自动唤醒 @ 127.0.0.1:%2)")
+                       .arg(variant)
+                       .arg(active_port_)
+                 : QStringLiteral("空闲已卸载 (%1 · 下次使用自动重装)").arg(variant));
 }
 
 bool TyModelManager::startDownload(const QString &variant,

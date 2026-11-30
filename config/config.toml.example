@@ -63,6 +63,7 @@ server_path = ""         # Optional custom llama-server path (default: ~/.local/
 model_2bit_path = ""
 custom_model_path = ""
 auto_start = true
+allow_api_wake = true    # Keep lightweight loopback wake gateway on port when sleeping so HTTP/D-Bus API requests wake the model
 
 [presets.quick]
 label = "直译"

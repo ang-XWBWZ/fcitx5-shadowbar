@@ -555,8 +555,12 @@ std::string sanitizeTranslationOutput(std::string_view raw, bool is_partial) {
         text.compare(text.size() - 3, 3, "```") == 0) {
         const size_t first_nl = text.find('\n');
         if (first_nl != std::string::npos && text.size() > first_nl + 4) {
-            text = utf8::trim(
-                text.substr(first_nl + 1, text.size() - first_nl - 4));
+            const std::string_view inner(text.data() + first_nl + 1,
+                                         text.size() - first_nl - 4);
+            // Only strip an accidental outer wrapper fence, not genuine multi-block Markdown.
+            if (inner.find("```") == std::string_view::npos) {
+                text = utf8::trim(inner);
+            }
         }
     }
     return text;
@@ -619,6 +623,24 @@ std::string extractLlmContentFromJson(const nlohmann::json &j) {
     }
     if (j.contains("response") && j["response"].is_string()) {
         return j["response"].get<std::string>();
+    }
+    return {};
+}
+
+std::string extractFinishReasonFromJson(const nlohmann::json &j) {
+    if (!j.is_object()) {
+        return {};
+    }
+    if (j.contains("choices") && j["choices"].is_array() &&
+        !j["choices"].empty()) {
+        const auto &c0 = j["choices"][0];
+        if (c0.is_object() && c0.contains("finish_reason") &&
+            c0["finish_reason"].is_string()) {
+            return asciiLower(utf8::trimView(c0["finish_reason"].get<std::string>()));
+        }
+    }
+    if (j.contains("done_reason") && j["done_reason"].is_string()) {
+        return asciiLower(utf8::trimView(j["done_reason"].get<std::string>()));
     }
     return {};
 }
@@ -878,14 +900,15 @@ struct InterceptState {
     HttpResponse last_response;
     std::string captured_raw;
     std::string inline_error;
+    std::string finish_reason;
     bool saw_sse_data = false;
     bool saw_content_delta = false;
     bool emitted_partial_tokens = false;
     uint64_t attempt_seq = 0;
 };
 
-int estimateHyMtMaxTokens(std::string_view text) {
-    return std::clamp<int>(static_cast<int>(text.size()) * 2 + 160, 192, 1792);
+int estimateHyMtMaxTokens(std::string_view text, std::string_view target_lang) {
+    return estimateTranslationMaxTokens(text, target_lang, 4096);
 }
 
 TranslationResult translateOpenAiOrOllama(
@@ -922,7 +945,7 @@ TranslationResult translateOpenAiOrOllama(
     payload["model"] = model;
     payload["stream"] = true;
     if (is_hymt) {
-        const int max_tokens = estimateHyMtMaxTokens(text);
+        const int max_tokens = estimateHyMtMaxTokens(text, preset.target_lang);
         nlohmann::json messages = nlohmann::json::array();
         const std::string trimmed_sys = utf8::trim(preset.system_prompt);
         if (!trimmed_sys.empty()) {
@@ -1030,6 +1053,10 @@ TranslationResult translateOpenAiOrOllama(
             if (!is_data_line) {
                 return;
             }
+            std::string fr = extractFinishReasonFromJson(j);
+            if (!fr.empty() && intercept) {
+                intercept->finish_reason = std::move(fr);
+            }
             std::string delta = extractLlmContentFromJson(j);
             if (!delta.empty()) {
                 if (intercept) {
@@ -1092,7 +1119,12 @@ TranslationResult translateOpenAiOrOllama(
     if (saw_stream_chunks) {
         std::string final_text = sanitizeTranslationOutput(accumulated, false);
         if (!final_text.empty()) {
-            return {.ok = true, .is_final = true, .translated_text = std::move(final_text)};
+            const bool is_truncated =
+                (intercept && intercept->finish_reason == "length");
+            return {.ok = true,
+                    .is_final = true,
+                    .truncated = is_truncated,
+                    .translated_text = std::move(final_text)};
         }
     }
 
@@ -1101,8 +1133,12 @@ TranslationResult translateOpenAiOrOllama(
         auto j = nlohmann::json::parse(resp.body);
         std::string content = extractLlmContentFromJson(j);
         content = sanitizeTranslationOutput(content, false);
+        const std::string fr = extractFinishReasonFromJson(j);
         if (!content.empty()) {
-            return {.ok = true, .is_final = true, .translated_text = std::move(content)};
+            return {.ok = true,
+                    .is_final = true,
+                    .truncated = (fr == "length"),
+                    .translated_text = std::move(content)};
         }
         return {.ok = false, .is_final = true, .error_message = "模型未返回有效译文"};
     } catch (const std::exception &e) {
@@ -1283,6 +1319,9 @@ HttpResponse curlHttpTransport(const HttpRequest &req,
                    std::min(static_cast<int>(total_timeout_ms), 1500), 6000));
 
     curl_easy_setopt(curl, CURLOPT_URL, req.url.c_str());
+    if (isLocalhostEndpoint(req.url)) {
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
+    }
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, total_timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_ms);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -1377,6 +1416,273 @@ static TranslationResult runOfflineLookup(const OfflineDictionary &dict,
             .is_final = true,
             .error_message =
                 "离线词典未命中（内置词库主要覆盖日常与开发常用词；可在「⚙ 设置 → 通用 → 离线词典」导入 .tsv / .csv / .json / .jsonl / StarDict .ifo / CC-CEDICT .u8 / SQLite 词库）"};
+}
+
+int estimateTranslationMaxTokens(std::string_view source_text,
+                                 std::string_view target_lang,
+                                 int ctx_limit) {
+    const size_t src_tokens = estimateTextTokens(source_text);
+    const std::string norm_tgt = asciiLower(utf8::trimView(target_lang));
+    // Account for typical script/token expansion across language pairs.
+    double ratio = 1.55;
+    if (norm_tgt == "zh" || norm_tgt == "zh-tw" || norm_tgt == "zh-cn" ||
+        norm_tgt == "zh-hans" || norm_tgt == "zh-hant") {
+        ratio = containsCjkCharacters(source_text) ? 1.15 : 1.25;
+    } else if (norm_tgt == "en") {
+        ratio = containsCjkCharacters(source_text) ? 1.75 : 1.35;
+    } else if (norm_tgt == "de" || norm_tgt == "fr" || norm_tgt == "ru" ||
+               norm_tgt == "ar") {
+        ratio = 1.70;
+    }
+    const int effective_ctx = std::max(512, ctx_limit);
+    const int max_output_cap =
+        std::clamp(effective_ctx - static_cast<int>(src_tokens) - 128, 128, 2048);
+    const int desired = static_cast<int>(src_tokens * ratio) + 64;
+    return std::clamp(desired, 64, max_output_cap);
+}
+
+ProtectedMarkdownText protectMarkdownForTranslation(std::string_view input) {
+    ProtectedMarkdownText res;
+    if (input.empty()) {
+        return res;
+    }
+    res.masked_text.reserve(input.size() + 32);
+
+    auto emit_slot = [&](std::string_view raw_span) {
+        const size_t idx = res.placeholders.size();
+        res.placeholders.emplace_back(raw_span);
+        res.masked_text += "@@SB";
+        res.masked_text += std::to_string(idx);
+        res.masked_text += "@@";
+        res.has_markdown = true;
+    };
+
+    auto match_fence_open = [&](size_t line_start, char &fence_ch, size_t &fence_len) -> bool {
+        size_t i = line_start;
+        while (i < input.size() && i < line_start + 3 && input[i] == ' ') {
+            ++i;
+        }
+        if (i >= input.size() || (input[i] != '`' && input[i] != '~')) {
+            return false;
+        }
+        const char ch = input[i];
+        size_t cnt = 0;
+        while (i < input.size() && input[i] == ch) {
+            ++cnt;
+            ++i;
+        }
+        if (cnt < 3) {
+            return false;
+        }
+        const size_t nl = input.find('\n', i);
+        const std::string_view rest =
+            (nl == std::string_view::npos) ? input.substr(i) : input.substr(i, nl - i);
+        if (ch == '`' && rest.find('`') != std::string_view::npos) {
+            return false;
+        }
+        fence_ch = ch;
+        fence_len = cnt;
+        return true;
+    };
+
+    auto match_fence_close = [&](size_t line_start, char fence_ch, size_t fence_len) -> bool {
+        size_t i = line_start;
+        while (i < input.size() && i < line_start + 3 && input[i] == ' ') {
+            ++i;
+        }
+        size_t cnt = 0;
+        while (i < input.size() && input[i] == fence_ch) {
+            ++cnt;
+            ++i;
+        }
+        if (cnt < fence_len) {
+            return false;
+        }
+        while (i < input.size() && input[i] != '\n') {
+            if (input[i] != ' ' && input[i] != '\t' && input[i] != '\r') {
+                return false;
+            }
+            ++i;
+        }
+        return true;
+    };
+
+    size_t i = 0;
+    while (i < input.size()) {
+        // 1. Fenced code block at start of line
+        if (i == 0 || input[i - 1] == '\n') {
+            char fch = 0;
+            size_t flen = 0;
+            if (match_fence_open(i, fch, flen)) {
+                size_t scan = input.find('\n', i);
+                size_t block_end = input.size();
+                while (scan != std::string_view::npos) {
+                    const size_t next_line = scan + 1;
+                    if (next_line >= input.size()) {
+                        block_end = input.size();
+                        break;
+                    }
+                    if (match_fence_close(next_line, fch, flen)) {
+                        size_t close_nl = input.find('\n', next_line);
+                        block_end = (close_nl == std::string_view::npos)
+                                        ? input.size()
+                                        : close_nl;
+                        break;
+                    }
+                    scan = input.find('\n', next_line);
+                }
+                emit_slot(input.substr(i, block_end - i));
+                i = block_end;
+                continue;
+            }
+            // Detect heading / list / blockquote markers for metadata
+            size_t peek = i;
+            while (peek < input.size() && peek < i + 3 && input[peek] == ' ') {
+                ++peek;
+            }
+            if (peek < input.size() &&
+                (input[peek] == '#' || input[peek] == '>' ||
+                 ((input[peek] == '-' || input[peek] == '*') &&
+                  peek + 1 < input.size() && input[peek + 1] == ' '))) {
+                res.has_markdown = true;
+            }
+        }
+
+        // 2. Inline code span (`...` or ``...``)
+        if (input[i] == '`') {
+            size_t open_len = 0;
+            while (i + open_len < input.size() && input[i + open_len] == '`') {
+                ++open_len;
+            }
+            size_t j = i + open_len;
+            bool found_close = false;
+            while (j < input.size()) {
+                if (input[j] == '`') {
+                    size_t close_len = 0;
+                    while (j + close_len < input.size() && input[j + close_len] == '`') {
+                        ++close_len;
+                    }
+                    if (close_len == open_len) {
+                        emit_slot(input.substr(i, j + close_len - i));
+                        i = j + close_len;
+                        found_close = true;
+                        break;
+                    }
+                    j += close_len;
+                } else {
+                    ++j;
+                }
+            }
+            if (found_close) {
+                continue;
+            }
+            res.masked_text.append(input.substr(i, open_len));
+            i += open_len;
+            continue;
+        }
+
+        // 3. Markdown link/image URL target: [label](url) -> [label](@@SBk@@)
+        if (input[i] == ']' && i + 1 < input.size() && input[i + 1] == '(') {
+            size_t p = i + 2;
+            int paren_depth = 1;
+            bool valid = true;
+            while (p < input.size() && paren_depth > 0) {
+                const char ch = input[p];
+                if (ch == '\n' || ch == '\r') {
+                    valid = false;
+                    break;
+                }
+                if (ch == '\\' && p + 1 < input.size()) {
+                    p += 2;
+                    continue;
+                }
+                if (ch == '(') {
+                    ++paren_depth;
+                } else if (ch == ')') {
+                    --paren_depth;
+                    if (paren_depth == 0) {
+                        break;
+                    }
+                }
+                ++p;
+            }
+            if (valid && paren_depth == 0 && p > i + 2) {
+                const std::string_view url_inner = input.substr(i + 2, p - (i + 2));
+                res.masked_text += "](";
+                emit_slot(url_inner);
+                res.masked_text.push_back(')');
+                i = p + 1;
+                continue;
+            }
+        }
+
+        // 4. Autolink <https://...> / <http://...> / <mailto:...>
+        if (input[i] == '<' &&
+            (input.substr(i).rfind("<https://", 0) == 0 ||
+             input.substr(i).rfind("<http://", 0) == 0 ||
+             input.substr(i).rfind("<mailto:", 0) == 0)) {
+            const size_t close = input.find('>', i + 1);
+            if (close != std::string_view::npos &&
+                input.substr(i + 1, close - i - 1).find_first_of(" \t\n\r<") ==
+                    std::string_view::npos) {
+                emit_slot(input.substr(i, close - i + 1));
+                i = close + 1;
+                continue;
+            }
+        }
+
+        res.masked_text.push_back(input[i]);
+        ++i;
+    }
+
+    return res;
+}
+
+std::string restoreMarkdownPlaceholders(std::string_view text,
+                                        const std::vector<std::string> &placeholders) {
+    if (placeholders.empty() || text.find('@') == std::string_view::npos) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size() + 64);
+    size_t i = 0;
+    while (i < text.size()) {
+        if (i + 5 < text.size() && text[i] == '@' && text[i + 1] == '@') {
+            size_t p = i + 2;
+            while (p < text.size() && text[p] == ' ') {
+                ++p;
+            }
+            if (p + 2 < text.size() &&
+                asciiLowerChar(text[p]) == 's' &&
+                asciiLowerChar(text[p + 1]) == 'b') {
+                p += 2;
+                while (p < text.size() && text[p] == ' ') {
+                    ++p;
+                }
+                const size_t dig_start = p;
+                size_t idx = 0;
+                while (p < text.size() && isAsciiDigitChar(text[p])) {
+                    idx = idx * 10 + static_cast<size_t>(text[p] - '0');
+                    ++p;
+                }
+                if (p > dig_start) {
+                    while (p < text.size() && text[p] == ' ') {
+                        ++p;
+                    }
+                    if (p + 1 < text.size() && text[p] == '@' && text[p + 1] == '@') {
+                        if (idx < placeholders.size()) {
+                            out.append(placeholders[idx]);
+                            i = p + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
 }
 
 TranslationResult translateSingleUnit(
@@ -1523,9 +1829,9 @@ TranslationResult translateSingleUnit(
         enrich_headers(req);
         intercept.last_request = req;
 
-        constexpr int kMaxAttempts = 2;
+        const int max_attempts = isLocalhostEndpoint(req.url) ? 5 : 2;
         HttpResponse final_resp;
-        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        for (int attempt = 0; attempt < max_attempts; ++attempt) {
             if (cancel.load(std::memory_order_relaxed)) {
                 final_resp.cancelled = true;
                 final_resp.error_message = "cancelled";
@@ -1565,14 +1871,19 @@ TranslationResult translateSingleUnit(
 
             final_resp = transport(attempt_req, cancel, spy_chunk);
 
+            const bool local_connect_retry =
+                isLocalhostEndpoint(req.url) && final_resp.status_code == 0;
+            const int allowed_attempts = local_connect_retry ? max_attempts : 2;
             const bool can_retry =
-                (attempt + 1 < kMaxAttempts) &&
+                (attempt + 1 < allowed_attempts) &&
                 !intercept.emitted_partial_tokens &&
                 !intercept.saw_content_delta &&
                 !cancel.load(std::memory_order_relaxed) &&
                 isRetryableHttpOrTransportFailure(final_resp);
             if (can_retry) {
-                const int delay_ms = (final_resp.status_code == 429) ? 320 : 200;
+                const int delay_ms =
+                    (final_resp.status_code == 429) ? 320
+                    : (local_connect_retry ? 250 : 200);
                 const auto after_sleep_rem =
                     std::chrono::duration_cast<std::chrono::milliseconds>(
                         overall_deadline - SteadyClock::now())
@@ -1597,33 +1908,44 @@ TranslationResult translateSingleUnit(
         return final_resp;
     };
 
+    const ProtectedMarkdownText md_prot = protectMarkdownForTranslation(text);
+    const std::string_view effective_text =
+        md_prot.placeholders.empty() ? text : std::string_view(md_prot.masked_text);
+    const bool has_md_slots = !md_prot.placeholders.empty();
+
     auto notify_partial = [&](std::string_view cleaned_partial) {
         if (!on_partial || cancel_flag.load(std::memory_order_relaxed) ||
             cleaned_partial.empty()) {
             return;
         }
         intercept.emitted_partial_tokens = true;
-        on_partial(cleaned_partial);
+        if (has_md_slots) {
+            const std::string restored =
+                restoreMarkdownPlaceholders(cleaned_partial, md_prot.placeholders);
+            on_partial(restored);
+        } else {
+            on_partial(cleaned_partial);
+        }
     };
 
     TranslationResult result;
     switch (effective.provider) {
     case ProviderKind::GoogleFree:
-        result = translateGoogleFree(effective, source_lang, text, budget_ms,
-                                     cancel_flag, retried_transport);
+        result = translateGoogleFree(effective, source_lang, effective_text,
+                                     budget_ms, cancel_flag, retried_transport);
         break;
     case ProviderKind::OpenAICompatible:
     case ProviderKind::Ollama:
         result = translateOpenAiOrOllama(
-            effective, source_lang, text, readonly_context, budget_ms,
+            effective, source_lang, effective_text, readonly_context, budget_ms,
             cancel_flag, retried_transport,
             on_partial ? std::function<void(std::string_view)>(notify_partial)
                        : std::function<void(std::string_view)>{},
             &intercept);
         break;
     case ProviderKind::DeepL:
-        result = translateDeepL(effective, source_lang, text, budget_ms,
-                                cancel_flag, retried_transport);
+        result = translateDeepL(effective, source_lang, effective_text,
+                                budget_ms, cancel_flag, retried_transport);
         break;
     case ProviderKind::Offline:
         return {.ok = false,
@@ -1661,9 +1983,15 @@ TranslationResult translateSingleUnit(
                 }
                 std::string content = extractLlmContentFromJson(j);
                 std::string cleaned = sanitizeTranslationOutput(content, false);
+                const std::string fr = extractFinishReasonFromJson(j);
                 if (!cleaned.empty()) {
+                    if (has_md_slots) {
+                        cleaned =
+                            restoreMarkdownPlaceholders(cleaned, md_prot.placeholders);
+                    }
                     return {.ok = true,
                             .is_final = true,
+                            .truncated = (fr == "length"),
                             .translated_text = std::move(cleaned)};
                 }
             } catch (...) {
@@ -1715,9 +2043,15 @@ TranslationResult translateSingleUnit(
                     }
                     std::string cleaned = sanitizeTranslationOutput(
                         extractLlmContentFromJson(fb_json), false);
+                    const std::string fr = extractFinishReasonFromJson(fb_json);
                     if (!cleaned.empty()) {
+                        if (has_md_slots) {
+                            cleaned = restoreMarkdownPlaceholders(cleaned,
+                                                                  md_prot.placeholders);
+                        }
                         return {.ok = true,
                                 .is_final = true,
+                                .truncated = (fr == "length"),
                                 .translated_text = std::move(cleaned)};
                     }
                 }
@@ -1729,6 +2063,11 @@ TranslationResult translateSingleUnit(
     if (result.ok) {
         result.translated_text =
             sanitizeTranslationOutput(result.translated_text, false);
+        if (has_md_slots) {
+            result.translated_text =
+                restoreMarkdownPlaceholders(result.translated_text,
+                                            md_prot.placeholders);
+        }
         if (result.translated_text.empty()) {
             return {.ok = false,
                     .is_final = true,
@@ -2040,6 +2379,23 @@ TranslationResult AsyncTranslationEngine::executeJob(
         return false;
     };
 
+    auto cap_readonly_context = [](std::string_view ctx, size_t max_bytes = 240) -> std::string {
+        ctx = utf8::trimView(ctx);
+        if (ctx.size() <= max_bytes) {
+            return std::string(ctx);
+        }
+        size_t cut = ctx.size() - max_bytes;
+        // Advance to a clean UTF-8 lead byte and word boundary if possible.
+        while (cut < ctx.size() && (static_cast<unsigned char>(ctx[cut]) & 0xC0) == 0x80) {
+            ++cut;
+        }
+        size_t sp = ctx.find(' ', cut);
+        if (sp != std::string_view::npos && sp + 1 < ctx.size() && (ctx.size() - sp) >= 40) {
+            cut = sp + 1;
+        }
+        return std::string(ctx.substr(cut));
+    };
+
     if (!job.lock_on_punctuation) {
         auto on_partial = [&](std::string_view partial) {
             if (cancel_flag->load(std::memory_order_relaxed) || !callback ||
@@ -2053,7 +2409,7 @@ TranslationResult AsyncTranslationEngine::executeJob(
         TranslationResult res = translateSingleUnit(
             job.preset, job.source_lang, job.source_text, "", job.timeout_ms,
             *cancel_flag, transport_, on_partial);
-        if (res.ok && res.is_final && !res.translated_text.empty()) {
+        if (res.ok && res.is_final && !res.translated_text.empty() && !res.truncated) {
             cache_.put(cache_scope, job.preset.target_lang,
                        utf8::trim(job.source_text), res.translated_text);
         } else if (!res.ok && !cancel_flag->load(std::memory_order_relaxed) &&
@@ -2085,7 +2441,8 @@ TranslationResult AsyncTranslationEngine::executeJob(
             locked_translations.push_back(*cached);
         } else {
             TranslationResult c_res = translateSingleUnit(
-                job.preset, job.source_lang, clause, last_locked_source,
+                job.preset, job.source_lang, clause,
+                cap_readonly_context(last_locked_source),
                 job.timeout_ms, *cancel_flag, transport_, {});
             if (!c_res.ok) {
                 if (!cancel_flag->load(std::memory_order_relaxed) &&
@@ -2098,8 +2455,10 @@ TranslationResult AsyncTranslationEngine::executeJob(
                 }
                 return c_res;
             }
-            cache_.put(cache_scope, job.preset.target_lang, clause,
-                       c_res.translated_text);
+            if (!c_res.truncated) {
+                cache_.put(cache_scope, job.preset.target_lang, clause,
+                           c_res.translated_text);
+            }
             locked_translations.push_back(std::move(c_res.translated_text));
         }
         last_locked_source = clause;
@@ -2141,13 +2500,17 @@ TranslationResult AsyncTranslationEngine::executeJob(
     };
 
     TranslationResult tail_res = translateSingleUnit(
-        job.preset, job.source_lang, tail_trimmed, last_locked_source,
+        job.preset, job.source_lang, tail_trimmed,
+        cap_readonly_context(last_locked_source),
         job.timeout_ms, *cancel_flag, transport_, on_tail_partial);
     if (tail_res.ok) {
-        cache_.put(cache_scope, job.preset.target_lang, tail_trimmed,
-                   tail_res.translated_text);
+        if (!tail_res.truncated) {
+            cache_.put(cache_scope, job.preset.target_lang, tail_trimmed,
+                       tail_res.translated_text);
+        }
         return {.ok = true,
                 .is_final = true,
+                .truncated = tail_res.truncated,
                 .translated_text =
                     join_parts(locked_translations, tail_res.translated_text)};
     }

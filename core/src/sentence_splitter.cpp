@@ -209,8 +209,124 @@ TranslationUnitStats countTranslationUnits(std::string_view text) {
     return stats;
 }
 
+size_t estimateTextTokens(std::string_view text) {
+    if (text.empty()) {
+        return 0;
+    }
+    size_t cjk = 0;
+    size_t word_tokens = 0;
+    size_t other_chars = 0;
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t next = i;
+        uint32_t cp = utf8::decodeAt(text, i, &next);
+        if (isCjkCharacter(cp)) {
+            ++cjk;
+            i = next;
+        } else if (isWordBaseCodepoint(cp)) {
+            const size_t word_end = scanWordEnd(text, i);
+            const size_t bytes = word_end - i;
+            // ~3.5-4 chars/token for Latin/code identifiers, min 1 token per word.
+            word_tokens += std::max<size_t>(1, (bytes + 3) / 4);
+            i = word_end;
+        } else {
+            if (cp != ' ' && cp != '\t') {
+                ++other_chars;
+            }
+            i = next;
+        }
+    }
+    // CJK averages ~1.1 tokens/char; punctuation/symbols ~0.6 tokens/char.
+    const size_t cjk_tokens = (cjk * 11 + 9) / 10;
+    const size_t sym_tokens = (other_chars * 6 + 9) / 10;
+    return std::max<size_t>(1, cjk_tokens + word_tokens + sym_tokens);
+}
+
+namespace {
+
+struct FenceStartInfo {
+    char ch = 0;
+    size_t count = 0;
+};
+
+bool parseFenceOpener(std::string_view line, FenceStartInfo &out) {
+    size_t i = 0;
+    while (i < line.size() && i < 3 && line[i] == ' ') {
+        ++i;
+    }
+    if (i >= line.size() || (line[i] != '`' && line[i] != '~')) {
+        return false;
+    }
+    const char fc = line[i];
+    size_t cnt = 0;
+    while (i < line.size() && line[i] == fc) {
+        ++cnt;
+        ++i;
+    }
+    if (cnt < 3) {
+        return false;
+    }
+    // CommonMark: backtick fence info string cannot contain backticks.
+    if (fc == '`' && line.substr(i).find('`') != std::string_view::npos) {
+        return false;
+    }
+    out.ch = fc;
+    out.count = cnt;
+    return true;
+}
+
+bool isFenceCloser(std::string_view line, const FenceStartInfo &open) {
+    size_t i = 0;
+    while (i < line.size() && i < 3 && line[i] == ' ') {
+        ++i;
+    }
+    size_t cnt = 0;
+    while (i < line.size() && line[i] == open.ch) {
+        ++cnt;
+        ++i;
+    }
+    if (cnt < open.count) {
+        return false;
+    }
+    while (i < line.size()) {
+        if (line[i] != ' ' && line[i] != '\t' && line[i] != '\r') {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
+size_t findFenceBlockEnd(std::string_view text, size_t fence_line_start) {
+    size_t nl = text.find('\n', fence_line_start);
+    if (nl == std::string_view::npos) {
+        return text.size();
+    }
+    FenceStartInfo open;
+    if (!parseFenceOpener(text.substr(fence_line_start, nl - fence_line_start), open)) {
+        return fence_line_start;
+    }
+    size_t line_start = nl + 1;
+    while (line_start < text.size()) {
+        size_t next_nl = text.find('\n', line_start);
+        size_t line_end = (next_nl == std::string_view::npos) ? text.size() : next_nl;
+        std::string_view line = text.substr(line_start, line_end - line_start);
+        if (isFenceCloser(line, open)) {
+            return (next_nl == std::string_view::npos) ? text.size() : next_nl + 1;
+        }
+        if (next_nl == std::string_view::npos) {
+            break;
+        }
+        line_start = next_nl + 1;
+    }
+    return text.size();
+}
+
+} // namespace
+
 std::vector<std::string> splitTextIntoScrollChunks(std::string_view text,
-                                                   size_t max_units) {
+                                                   size_t max_units,
+                                                   size_t max_est_tokens) {
     std::vector<std::string> chunks;
     std::string_view trimmed = utf8::trimView(text);
     if (trimmed.empty()) {
@@ -229,11 +345,22 @@ std::vector<std::string> splitTextIntoScrollChunks(std::string_view text,
 
         size_t i = pos;
         size_t units = 0;
+        size_t est_tokens = 0;
         size_t last_strong_end = 0;
         size_t last_strong_units = 0;
         size_t last_weak_end = 0;
         size_t last_weak_units = 0;
         size_t last_unit_end = 0;
+
+        auto within_budget = [&]() {
+            if (units >= max_units) {
+                return false;
+            }
+            if (max_est_tokens > 0 && units > 0 && est_tokens >= max_est_tokens) {
+                return false;
+            }
+            return true;
+        };
 
         auto attach_trailing_punct = [&](size_t from) {
             size_t end_pos = from;
@@ -251,20 +378,70 @@ std::vector<std::string> splitTextIntoScrollChunks(std::string_view text,
             return end_pos;
         };
 
-        while (i < trimmed.size() && units < max_units) {
+        while (i < trimmed.size() && within_budget()) {
+            // Keep Markdown fenced code blocks atomic when they fit within generous bounds.
+            if (i == pos || trimmed[i - 1] == '\n') {
+                size_t line_nl = trimmed.find('\n', i);
+                std::string_view cur_line =
+                    (line_nl == std::string_view::npos)
+                        ? trimmed.substr(i)
+                        : trimmed.substr(i, line_nl - i);
+                FenceStartInfo open_fence;
+                if (parseFenceOpener(cur_line, open_fence)) {
+                    const size_t fence_end = findFenceBlockEnd(trimmed, i);
+                    const std::string_view fence_slice =
+                        trimmed.substr(i, fence_end - i);
+                    const size_t fence_units =
+                        std::max<size_t>(1, countTranslationUnits(fence_slice).total_units);
+                    const size_t fence_tokens = estimateTextTokens(fence_slice);
+                    const size_t hard_unit_cap = std::max<size_t>(max_units * 3, 1200);
+                    const size_t hard_tok_cap =
+                        max_est_tokens > 0 ? std::max<size_t>(max_est_tokens * 2, 1600) : 0;
+
+                    const bool fits_with_current =
+                        (units + fence_units <= max_units) &&
+                        (max_est_tokens == 0 || est_tokens + fence_tokens <= max_est_tokens);
+                    if (i > pos && !fits_with_current) {
+                        // Finish current chunk right before the code fence.
+                        last_strong_end = i;
+                        last_strong_units = units;
+                        break;
+                    }
+                    if (fence_units <= hard_unit_cap &&
+                        (hard_tok_cap == 0 || fence_tokens <= hard_tok_cap)) {
+                        units += fence_units;
+                        est_tokens += fence_tokens;
+                        last_unit_end = fence_end;
+                        last_strong_end = fence_end;
+                        last_strong_units = units;
+                        i = fence_end;
+                        if (units >= max_units ||
+                            (max_est_tokens > 0 && est_tokens >= max_est_tokens)) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+
             size_t next = i;
             uint32_t cp = utf8::decodeAt(trimmed, i, &next);
 
             if (isCjkCharacter(cp)) {
                 ++units;
+                est_tokens += 1;
                 last_unit_end = next;
                 i = next;
             } else if (isWordBaseCodepoint(cp)) {
                 size_t word_end = scanWordEnd(trimmed, i);
                 ++units;
+                est_tokens += std::max<size_t>(1, (word_end - i + 3) / 4);
                 last_unit_end = word_end;
                 i = word_end;
             } else {
+                if (cp != ' ' && cp != '\t') {
+                    ++est_tokens;
+                }
                 if (isSentenceTerminatorCodepoint(cp, trimmed, i, next)) {
                     size_t end_pos = attach_trailing_punct(next);
                     last_strong_end = end_pos;

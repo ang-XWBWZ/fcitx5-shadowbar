@@ -20,8 +20,8 @@ QString parseActionFlag(const QStringList &args) {
     for (int i = 1; i < args.size(); ++i) {
         const QString &a = args.at(i);
         if (a == "--toggle" || a == "--show" || a == "--settings" ||
-            a == "--sync-orb" || a == "--wake-ty" || a == "--reset" ||
-            a == "--quit") {
+            a == "--sync-orb" || a == "--standby" || a == "--wake-ty" ||
+            a == "--reset" || a == "--quit") {
             return a;
         }
         if (a == "--help" || a == "-h") {
@@ -40,6 +40,9 @@ QString dbusMethodForAction(const QString &action) {
     }
     if (action == "--sync-orb") {
         return "SyncOrb";
+    }
+    if (action == "--standby") {
+        return "Standby";
     }
     if (action == "--wake-ty") {
         return "WakeTy";
@@ -64,11 +67,12 @@ int main(int argc, char **argv) {
     const QString action = parseActionFlag(raw_args);
     if (action == "--help") {
         std::cout
-            << "Usage: shadowbar-float [--toggle|--show|--settings|--sync-orb|--wake-ty|--reset|--quit]\n"
+            << "Usage: shadowbar-float [--toggle|--show|--settings|--sync-orb|--standby|--wake-ty|--reset|--quit]\n"
             << "  --toggle     Toggle floating translation window (default)\n"
             << "  --show       Show floating window and read clipboard if enabled\n"
             << "  --settings   Open tabbed Settings & API preset manager\n"
             << "  --sync-orb   Sync desktop floating orb visibility from config.toml\n"
+            << "  --standby    Start lightweight background API wake gateway / orb if enabled\n"
             << "  --wake-ty    Silently prewarm/wake local HY-MT model server if enabled\n"
             << "  --reset      Reset floating window position & size to screen center\n"
             << "  --quit       Quit background floating UI service\n";
@@ -96,10 +100,19 @@ int main(int argc, char **argv) {
               cfg_mgr.config().floating_show_orb)) {
             return 0;
         }
+    } else if (action == "--standby") {
+        shadowbar::ConfigManager cfg_mgr;
+        cfg_mgr.ensureAndLoad();
+        if (!(cfg_mgr.config().floating_enabled &&
+              cfg_mgr.config().floating_show_orb) &&
+            !cfg_mgr.config().hymt_allow_api_wake) {
+            return 0;
+        }
     } else if (action == "--wake-ty") {
         shadowbar::ConfigManager cfg_mgr;
         cfg_mgr.ensureAndLoad();
-        if (!cfg_mgr.config().hymt_auto_start) {
+        if (!cfg_mgr.config().hymt_auto_start &&
+            !cfg_mgr.config().hymt_allow_api_wake) {
             return 0;
         }
     }

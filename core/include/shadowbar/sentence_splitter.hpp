@@ -29,10 +29,15 @@ struct TranslationUnitStats {
 /// Counts segment budget units using character counts for CJK and word counts for English/Latin.
 TranslationUnitStats countTranslationUnits(std::string_view text);
 
-/// Splits long text into segments of at most `max_units` (CJK per character, English/Latin per word).
-/// Prefers breaking at punctuation before the limit (sentence/newline boundaries first,
-/// then clause punctuation), falling back to clean word/CJK boundaries without cutting words mid-token.
+/// Estimates LLM token count for `text` using script-aware heuristics (CJK chars, Latin words, symbols).
+size_t estimateTextTokens(std::string_view text);
+
+/// Splits long text into segments of at most `max_units` (CJK per character, English/Latin per word),
+/// and optionally caps estimated tokens per segment when `max_est_tokens > 0`.
+/// Preserves Markdown fenced code blocks / tables intact when possible and prefers breaking at
+/// Markdown structural or sentence boundaries before clause punctuation.
 std::vector<std::string> splitTextIntoScrollChunks(std::string_view text,
-                                                   size_t max_units);
+                                                   size_t max_units,
+                                                   size_t max_est_tokens = 0);
 
 } // namespace shadowbar

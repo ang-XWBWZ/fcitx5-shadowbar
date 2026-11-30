@@ -133,6 +133,7 @@ private:
     QCheckBox *floating_orb_check_ = nullptr;
     QCheckBox *floating_pinned_check_ = nullptr;
     QCheckBox *floating_result_only_check_ = nullptr;
+    QCheckBox *floating_render_markdown_check_ = nullptr;
     QSpinBox *floating_font_scale_spin_ = nullptr;
     QSpinBox *floating_segment_chars_spin_ = nullptr;
 
@@ -178,6 +179,7 @@ private:
     QRadioButton *ty_variant_custom_ = nullptr;
     QLabel *ty_files_status_ = nullptr;
     QComboBox *ty_mirror_combo_ = nullptr;
+    QComboBox *ty_engine_mode_combo_ = nullptr;
     QComboBox *ty_backend_combo_ = nullptr;
     QLineEdit *ty_server_path_edit_ = nullptr;
     QLineEdit *ty_model_2_edit_ = nullptr;
@@ -187,6 +189,7 @@ private:
     QSpinBox *ty_idle_unload_spin_ = nullptr;
     int ty_loaded_idle_minutes_ = 5;
     QCheckBox *ty_auto_start_check_ = nullptr;
+    QCheckBox *ty_allow_api_wake_check_ = nullptr;
     QPushButton *ty_download_btn_ = nullptr;
     QPushButton *ty_download_engine_btn_ = nullptr;
     QPushButton *ty_cancel_dl_btn_ = nullptr;

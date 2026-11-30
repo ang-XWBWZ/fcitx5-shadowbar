@@ -279,9 +279,14 @@ ShadowBarAddon::ShadowBarAddon(fcitx::Instance *instance)
     setupStatusMenu();
 
     reloadConfig();
-    if (config_mgr_.config().floating_enabled &&
-        config_mgr_.config().floating_show_orb) {
+    const auto &init_cfg = config_mgr_.config();
+    const bool has_local_hymt = std::any_of(
+        init_cfg.presets.begin(), init_cfg.presets.end(),
+        [](const Preset &p) { return isLocalHyMtPreset(p); });
+    if (init_cfg.floating_enabled && init_cfg.floating_show_orb) {
         launchFloatingUi("--sync-orb");
+    } else if (init_cfg.hymt_allow_api_wake && has_local_hymt) {
+        launchFloatingUi("--standby");
     }
 
     commit_filter_conn_ = instance_->connect<fcitx::Instance::CommitFilter>(
@@ -578,6 +583,8 @@ void ShadowBarAddon::setConfig(const fcitx::RawConfig &config) {
 void ShadowBarAddon::hotReloadTomlIfNeeded() {
     const bool prev_enabled = config_mgr_.config().floating_enabled;
     const bool prev_orb = config_mgr_.config().floating_show_orb;
+    const bool prev_api_wake = config_mgr_.config().hymt_allow_api_wake;
+    const int prev_port = config_mgr_.config().hymt_port;
     if (config_mgr_.reloadIfModified()) {
         syncFcitxConfigFromToml();
         translator_.setCacheCapacity(config_mgr_.config().cache_size);
@@ -587,6 +594,9 @@ void ShadowBarAddon::hotReloadTomlIfNeeded() {
         if (prev_enabled != config_mgr_.config().floating_enabled ||
             prev_orb != config_mgr_.config().floating_show_orb) {
             launchFloatingUi("--sync-orb");
+        } else if (prev_api_wake != config_mgr_.config().hymt_allow_api_wake ||
+                   prev_port != config_mgr_.config().hymt_port) {
+            launchFloatingUi("--standby");
         }
     }
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ty_api_wake_proxy.hpp"
 #include "ty_model_helpers.hpp"
 
 #include <QElapsedTimer>
@@ -12,6 +13,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -73,7 +76,16 @@ public:
     /// Tracks active in-flight translations so idle-unload never stops mid-generation.
     void beginTranslationActivity();
     void endTranslationActivity();
-    int activeRequests() const { return active_requests_; }
+    int activeRequests() const;
+
+    /// Configures loopback HTTP API wake gateway on `port`.
+    using WakeCallback = std::function<void()>;
+    void configureApiWake(bool enabled,
+                          int port,
+                          const QString &model_id,
+                          WakeCallback wake_cb);
+    bool isApiWakeEnabled() const { return api_wake_enabled_; }
+    bool isApiWakeListening() const;
 
     /// Downloads official Hy-MT2-1.8B GGUF variant using `curl` into `dest_path`.
     bool startDownload(const QString &variant,
@@ -117,6 +129,7 @@ private:
     void scheduleIdleUnloadTimer(qint64 delay_ms = -1);
     void onIdleTimerFired();
     void unloadForIdle();
+    void syncProxyState();
     bool startCurlDownload(const QString &tag,
                            const QString &url,
                            const QString &dest_path,
@@ -131,12 +144,18 @@ private:
     int idle_unload_sec_ = 300;
     int active_requests_ = 0;
 
+    std::unique_ptr<TyApiWakeProxy> wake_proxy_;
+    bool api_wake_enabled_ = false;
+    QString api_wake_model_id_ = QStringLiteral("hy-mt2-1.8b-2bit");
+    WakeCallback api_wake_cb_;
+
     ServerState state_ = ServerState::Stopped;
     QString active_variant_;
     QString active_model_path_;
     QString active_binary_path_;
     QString active_backend_mode_ = QStringLiteral("auto");
     int active_port_ = 18081;
+    int active_backend_port_ = 18081;
     int active_threads_ = 0;
     int active_gpu_layers_ = 99;
     int offloaded_layers_ = 0;

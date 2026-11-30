@@ -91,6 +91,7 @@ if(BUILD_FLOATING_UI)
         test_floating_ui_helpers.cpp
         "${CMAKE_SOURCE_DIR}/floating-ui/hotkey_util.cpp"
         "${CMAKE_SOURCE_DIR}/floating-ui/ty_model_helpers.cpp"
+        "${CMAKE_SOURCE_DIR}/floating-ui/ty_api_wake_proxy.cpp"
         "${CMAKE_SOURCE_DIR}/floating-ui/clipboard_monitor.cpp"
         "${CMAKE_SOURCE_DIR}/floating-ui/zh_env_fixer.cpp"
     )

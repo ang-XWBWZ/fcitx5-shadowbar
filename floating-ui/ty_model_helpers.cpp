@@ -40,6 +40,14 @@ QString normalizeTyVariant(const QString &variant) {
     return QStringLiteral("2bit");
 }
 
+QString normalizeTyEngineMode(const QString &mode) {
+    const QString m = mode.trimmed().toLower();
+    if (m == QLatin1String("dedicated")) {
+        return QStringLiteral("dedicated");
+    }
+    return QStringLiteral("general");
+}
+
 QString normalizeTyBackend(const QString &backend) {
     const QString b = backend.trimmed().toLower();
     if (b == QLatin1String("vulkan") || b == QLatin1String("gpu")) {
@@ -49,6 +57,13 @@ QString normalizeTyBackend(const QString &backend) {
         return QStringLiteral("cpu");
     }
     return QStringLiteral("auto");
+}
+
+QString normalizeTyRuntimeBackend(const QString &backend) {
+    if (backend.trimmed().toLower() == QLatin1String("dedicated")) {
+        return QStringLiteral("dedicated");
+    }
+    return normalizeTyBackend(backend);
 }
 
 int tyBackendGpuLayers(const QString &backend) {
@@ -123,6 +138,10 @@ QString defaultTyServerInstallPath() {
     return defaultShadowbarShareDir() + QStringLiteral("/bin/llama-server");
 }
 
+QString defaultDedicatedEngineInstallPath() {
+    return defaultShadowbarShareDir() + QStringLiteral("/bin/shadowbar-hy-engine");
+}
+
 QString defaultTyModelPath(const QString &variant) {
     const TyModelSpec spec = tyModelSpec(variant);
     if (spec.default_filename.isEmpty()) {
@@ -173,6 +192,58 @@ QString resolvedTyServerBinary(const ShadowConfig &cfg) {
     return share_bin;
 }
 
+QString resolvedDedicatedEngineBinary(const ShadowConfig &cfg) {
+    const QString configured =
+        QString::fromStdString(cfg.hymt_dedicated_engine_path).trimmed();
+    if (!configured.isEmpty()) {
+        return configured;
+    }
+
+    const QString share_bin = defaultDedicatedEngineInstallPath();
+    const QString local_bin =
+        QDir::homePath() + QStringLiteral("/.local/bin/shadowbar-hy-engine");
+
+    QStringList candidates;
+    candidates << share_bin << local_bin;
+    if (QCoreApplication::instance()) {
+        candidates << (QCoreApplication::applicationDirPath() +
+                       QStringLiteral("/shadowbar-hy-engine"));
+    }
+    for (const QString &cand : candidates) {
+        const QFileInfo fi(cand);
+        if (fi.exists() && fi.isExecutable()) {
+            return cand;
+        }
+    }
+
+    const QString found =
+        QStandardPaths::findExecutable(QStringLiteral("shadowbar-hy-engine"));
+    if (!found.isEmpty()) {
+        return found;
+    }
+    return share_bin;
+}
+
+bool shouldUseDedicatedEngine(const ShadowConfig &cfg, const QString &variant) {
+    return normalizeTyEngineMode(QString::fromStdString(cfg.hymt_engine_mode)) ==
+               QLatin1String("dedicated") &&
+           normalizeTyVariant(variant) == QLatin1String("2bit");
+}
+
+QString resolvedTyRuntimeBinary(const ShadowConfig &cfg, const QString &variant) {
+    if (shouldUseDedicatedEngine(cfg, variant)) {
+        return resolvedDedicatedEngineBinary(cfg);
+    }
+    return resolvedTyServerBinary(cfg);
+}
+
+QString resolvedTyRuntimeBackend(const ShadowConfig &cfg, const QString &variant) {
+    if (shouldUseDedicatedEngine(cfg, variant)) {
+        return QStringLiteral("dedicated");
+    }
+    return normalizeTyBackend(QString::fromStdString(cfg.hymt_backend));
+}
+
 QStringList buildTyServerArgs(const QString &model_path,
                               int port,
                               int threads,
@@ -188,6 +259,21 @@ QStringList buildTyServerArgs(const QString &model_path,
          << QStringLiteral("-lv") << QStringLiteral("4");
     if (threads > 0) {
         args << QStringLiteral("-t") << QString::number(std::clamp(threads, 1, 256));
+    }
+    return args;
+}
+
+QStringList buildDedicatedEngineArgs(const QString &model_path,
+                                     int port,
+                                     int threads,
+                                     int ctx_size) {
+    QStringList args;
+    args << QStringLiteral("--serve") << model_path.trimmed()
+         << QStringLiteral("--port") << QString::number(clampPort(port))
+         << QStringLiteral("--ctx") << QString::number(std::clamp(ctx_size, 512, 8192));
+    if (threads > 0) {
+        args << QStringLiteral("--threads")
+             << QString::number(std::clamp(threads, 1, 256));
     }
     return args;
 }

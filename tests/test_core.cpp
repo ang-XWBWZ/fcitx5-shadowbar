@@ -1259,12 +1259,15 @@ void testHyMtPromptAndConfig() {
 
     // 2. [hymt] config roundtrip, legacy variant migration & validation
     ShadowConfig cfg;
+    assert(cfg.hymt_engine_mode == "general");
     cfg.hymt_variant = "2bit";
+    cfg.hymt_engine_mode = "dedicated";
     cfg.hymt_backend = "vulkan";
     cfg.hymt_port = 18999;
     cfg.hymt_threads = 8;
     cfg.hymt_mirror = "hf-mirror";
     cfg.hymt_server_path = "/tmp/llama-server";
+    cfg.hymt_dedicated_engine_path = "/tmp/shadowbar-hy-engine";
     cfg.hymt_model_2bit_path = "/tmp/Hy-MT2-1.8B-2Bit.gguf";
     cfg.hymt_custom_model_path = "/tmp/custom.gguf";
     cfg.hymt_idle_unload_sec = 420;
@@ -1275,15 +1278,29 @@ void testHyMtPromptAndConfig() {
     std::string err;
     assert(ConfigManager::parseToml(dumped, parsed, &err));
     assert(parsed.hymt_variant == "2bit");
+    assert(parsed.hymt_engine_mode == "dedicated");
     assert(parsed.hymt_backend == "vulkan");
     assert(parsed.hymt_port == 18999);
     assert(parsed.hymt_threads == 8);
     assert(parsed.hymt_mirror == "hf-mirror");
     assert(parsed.hymt_server_path == "/tmp/llama-server");
+    assert(parsed.hymt_dedicated_engine_path == "/tmp/shadowbar-hy-engine");
     assert(parsed.hymt_model_2bit_path == "/tmp/Hy-MT2-1.8B-2Bit.gguf");
     assert(parsed.hymt_custom_model_path == "/tmp/custom.gguf");
     assert(parsed.hymt_idle_unload_sec == 420);
     assert(parsed.hymt_auto_start == false);
+    assert(cfg.hymt_allow_api_wake == true);
+    cfg.hymt_allow_api_wake = false;
+    const std::string dumped_no_wake = ConfigManager::serializeToml(cfg);
+    assert(dumped_no_wake.find("allow_api_wake = false") != std::string::npos);
+    ShadowConfig parsed_no_wake;
+    assert(ConfigManager::parseToml(dumped_no_wake, parsed_no_wake, &err));
+    assert(parsed_no_wake.hymt_allow_api_wake == false);
+
+    ShadowConfig invalid_mode;
+    assert(ConfigManager::parseToml("[hymt]\nengine_mode = \"bogus\"\n",
+                                    invalid_mode, &err));
+    assert(invalid_mode.hymt_engine_mode == "general");
 
     ShadowConfig legacy;
     assert(ConfigManager::parseToml("[hymt]\nvariant = \"1.25bit\"\n", legacy, &err));
@@ -1733,6 +1750,231 @@ void testAsyncTranslationEngineMultiSession() {
     }
 }
 
+void testMarkdownAndTokenBudgetSupport() {
+    // 1. Protect & restore Markdown spans (fenced blocks, inline code, link targets, autolinks).
+    const std::string md_src =
+        "Use `print(x)` or see [Docs](https://example.com/docs?v=1) and <https://a.example>.\n"
+        "```cpp\n"
+        "int main() { return 0; }\n"
+        "```\n"
+        "Done.";
+    const ProtectedMarkdownText prot = protectMarkdownForTranslation(md_src);
+    assert(prot.has_markdown);
+    assert(prot.placeholders.size() == 4);
+    assert(prot.masked_text.find("print(x)") == std::string::npos);
+    assert(prot.masked_text.find("https://example.com/docs?v=1") == std::string::npos);
+    assert(prot.masked_text.find("int main()") == std::string::npos);
+    assert(prot.masked_text.find("[Docs](@@SB") != std::string::npos);
+
+    const std::string noisy_llm =
+        "使用 @@ sb 0 @@ 或查看 [文档](@@SB1@@) 与 @@SB 2@@。\n@@SB3@@\n完成。";
+    const std::string restored = restoreMarkdownPlaceholders(noisy_llm, prot.placeholders);
+    assert(restored.find("`print(x)`") != std::string::npos);
+    assert(restored.find("[文档](https://example.com/docs?v=1)") != std::string::npos);
+    assert(restored.find("<https://a.example>") != std::string::npos);
+    assert(restored.find("```cpp\nint main() { return 0; }\n```") != std::string::npos);
+
+    // 2. translateSingleUnit preserves protected Markdown and sanitizeTranslationOutput keeps multi-fence docs.
+    std::string sent_payload;
+    auto md_transport = [&](const HttpRequest &req,
+                            const std::atomic<bool> &,
+                            HttpStreamChunkCallback) -> HttpResponse {
+        sent_payload = req.body;
+        HttpResponse resp;
+        resp.status_code = 200;
+        resp.body = R"({"choices":[{"finish_reason":"stop","message":{"content":"请运行 @@SB0@@：\n@@SB1@@"}}]})";
+        return resp;
+    };
+    Preset openai_p;
+    openai_p.id = "md_openai";
+    openai_p.provider = ProviderKind::OpenAICompatible;
+    openai_p.endpoint = "http://127.0.0.1:18082/v1";
+    openai_p.api_key = "test-key";
+    openai_p.model = "mock-model";
+    openai_p.target_lang = "zh";
+
+    std::atomic<bool> cancel{false};
+    const TranslationResult md_res = translateSingleUnit(
+        openai_p,
+        "en",
+        "Run `make test`:\n```bash\nctest --output-on-failure\n```",
+        "",
+        2000,
+        cancel,
+        md_transport,
+        {});
+    assert(md_res.ok);
+    assert(!md_res.truncated);
+    assert(sent_payload.find("@@SB0@@") != std::string::npos);
+    assert(sent_payload.find("make test") == std::string::npos);
+    assert(md_res.translated_text == "请运行 `make test`：\n```bash\nctest --output-on-failure\n```");
+
+    const std::string multi_fence =
+        "```cpp\nint a = 1;\n```\n说明\n```cpp\nint b = 2;\n```";
+    auto multi_fence_transport = [&](const HttpRequest &,
+                                     const std::atomic<bool> &,
+                                     HttpStreamChunkCallback) -> HttpResponse {
+        HttpResponse resp;
+        resp.status_code = 200;
+        resp.body =
+            R"({"choices":[{"finish_reason":"stop","message":{"content":"```cpp\nint a = 1;\n```\n说明\n```cpp\nint b = 2;\n```"}}]})";
+        return resp;
+    };
+    const TranslationResult multi_fence_res = translateSingleUnit(
+        openai_p, "en", "Two blocks", "", 2000, cancel, multi_fence_transport, {});
+    assert(multi_fence_res.ok && multi_fence_res.translated_text == multi_fence);
+
+    // 3. splitTextIntoScrollChunks keeps code blocks atomic and honors max_est_tokens.
+    const std::string long_md =
+        "First sentence. Second sentence.\n"
+        "```python\n"
+        "def f(x):\n"
+        "    return x + 1\n"
+        "```\n"
+        "Third sentence. Fourth sentence.";
+    const auto md_chunks = splitTextIntoScrollChunks(long_md, 4, 24);
+    assert(md_chunks.size() >= 3);
+    bool found_intact_fence = false;
+    for (const auto &ch : md_chunks) {
+        if (ch.find("```python") != std::string::npos) {
+            assert(ch.find("return x + 1") != std::string::npos);
+            assert(ch.find("```\n") != std::string::npos || ch.ends_with("```"));
+            found_intact_fence = true;
+        }
+    }
+    assert(found_intact_fence);
+
+    // 4. Token estimator & direction-aware max_tokens budget.
+    assert(estimateTextTokens("") == 0);
+    const std::string zh_sample = "这是一个用于测试长度预算的中文长句子内容。";
+    const size_t zh_toks = estimateTextTokens(zh_sample);
+    assert(zh_toks >= 18);
+    const int budget_to_en = estimateTranslationMaxTokens(zh_sample, "en", 4096);
+    const int budget_to_zh = estimateTranslationMaxTokens(zh_sample, "zh", 4096);
+    assert(budget_to_en > budget_to_zh);
+    const int tight_ctx = estimateTranslationMaxTokens(std::string(600, 'a'), "en", 512);
+    assert(tight_ctx >= 64 && tight_ctx <= 384);
+
+    // 5. Truncation detection (`finish_reason` / `done_reason` == "length") and cache bypass.
+    std::atomic<int> trunc_calls{0};
+    auto trunc_transport = [&](const HttpRequest &,
+                               const std::atomic<bool> &,
+                               HttpStreamChunkCallback) -> HttpResponse {
+        ++trunc_calls;
+        HttpResponse resp;
+        resp.status_code = 200;
+        if (trunc_calls == 1) {
+            resp.body = R"({"choices":[{"finish_reason":"length","message":{"content":"Partial output"}}]})";
+        } else {
+            resp.body = R"({"choices":[{"finish_reason":"stop","message":{"content":"Complete output"}}]})";
+        }
+        return resp;
+    };
+
+    const TranslationResult r_trunc = translateSingleUnit(
+        openai_p, "en", "Hello world", "", 2000, cancel, trunc_transport, {});
+    assert(r_trunc.ok && r_trunc.truncated);
+    assert(r_trunc.translated_text == "Partial output");
+
+    Preset ollama_p = openai_p;
+    ollama_p.id = "md_ollama";
+    ollama_p.provider = ProviderKind::Ollama;
+    ollama_p.endpoint = "http://127.0.0.1:11434";
+    auto ollama_trunc_transport = [&](const HttpRequest &,
+                                      const std::atomic<bool> &,
+                                      HttpStreamChunkCallback) -> HttpResponse {
+        HttpResponse resp;
+        resp.status_code = 200;
+        resp.body = R"({"response":"Cut off","done":true,"done_reason":"length"})";
+        return resp;
+    };
+    const TranslationResult o_trunc = translateSingleUnit(
+        ollama_p, "en", "Hello world", "", 2000, cancel, ollama_trunc_transport, {});
+    assert(o_trunc.ok && o_trunc.truncated);
+
+    // AsyncTranslationEngine must NOT cache a truncated result.
+    trunc_calls = 0;
+    AsyncTranslationEngine cache_engine(trunc_transport, 64, 5);
+    auto submit_sync = [&](uint64_t rev, std::string_view src) {
+        std::mutex lm;
+        std::condition_variable lcv;
+        bool done = false;
+        TranslationResult final_res;
+        TranslationJob job;
+        job.session_id = 500;
+        job.revision = rev;
+        job.source_text = std::string(src);
+        job.source_lang = "en";
+        job.preset = openai_p;
+        job.immediate = true;
+        job.bypass_cache = false;
+        job.debounce_ms = 0;
+        job.timeout_ms = 2000;
+        cache_engine.submit(
+            std::move(job),
+            [&](uint64_t r, TranslationResult res) {
+                if (r == rev && res.is_final) {
+                    std::lock_guard<std::mutex> lk(lm);
+                    final_res = std::move(res);
+                    done = true;
+                    lcv.notify_all();
+                }
+            });
+        std::unique_lock<std::mutex> lk(lm);
+        lcv.wait_for(lk, std::chrono::seconds(2), [&] { return done; });
+        assert(done);
+        return final_res;
+    };
+    const TranslationResult first_async = submit_sync(1, "Uncached truncated sentence");
+    assert(first_async.ok && first_async.truncated);
+    const TranslationResult second_async = submit_sync(2, "Uncached truncated sentence");
+    assert(second_async.ok && !second_async.truncated);
+    assert(second_async.translated_text == "Complete output");
+    assert(trunc_calls == 2);
+
+    // 7. Localhost connect-failure retry allows up to 5 attempts so local wake proxy/daemon startup succeeds.
+    {
+        std::atomic<int> local_attempts{0};
+        HttpTransport wake_boot_mock =
+            [&](const HttpRequest &, const std::atomic<bool> &,
+                HttpStreamChunkCallback) -> HttpResponse {
+            const int n = ++local_attempts;
+            if (n < 4) {
+                return {.status_code = 0, .error_message = "Connection refused"};
+            }
+            return {.status_code = 200,
+                    .body = R"({"choices":[{"message":{"content":"Awake OK"}}]})"};
+        };
+        Preset local_ty{
+            .id = "ty_local_boot",
+            .label = "Local TY",
+            .provider = ProviderKind::OpenAICompatible,
+            .endpoint = "http://127.0.0.1:18081/v1/chat/completions",
+            .api_key = "",
+            .model = "hy-mt2-1.8b-2bit",
+            .system_prompt = "",
+            .target_lang = "en",
+        };
+        std::atomic<bool> local_cancel{false};
+        const TranslationResult wake_res = translateSingleUnit(
+            local_ty, "zh", "唤醒测试", "", 5000, local_cancel, wake_boot_mock, {});
+        assert(wake_res.ok);
+        assert(wake_res.translated_text == "Awake OK");
+        assert(local_attempts.load() == 4);
+    }
+
+    // 6. `[floating].render_markdown` TOML round-trip.
+    ShadowConfig cfg;
+    assert(cfg.floating_render_markdown == true);
+    cfg.floating_render_markdown = false;
+    const std::string toml = ConfigManager::serializeToml(cfg);
+    assert(toml.find("render_markdown = false") != std::string::npos);
+    ShadowConfig parsed;
+    std::string cfg_err;
+    assert(ConfigManager::parseToml(toml, parsed, &cfg_err));
+    assert(parsed.floating_render_markdown == false);
+}
+
 int main() {
     testUtf8Helpers();
     testConfigTomlAndSecrets();
@@ -1747,6 +1989,7 @@ int main() {
     testMultilangAndDictFormats();
     testEngineLifecycleAndSanitizeFastPath();
     testAsyncTranslationEngineMultiSession();
+    testMarkdownAndTokenBudgetSupport();
     std::cout << "ALL shadowbar_core tests PASSED.\n";
     return 0;
 }

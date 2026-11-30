@@ -32,6 +32,7 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QScrollBar>
@@ -43,6 +44,12 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QStyleHints>
+#include <QTextBlock>
+#include <QTextBlockUserData>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTextDocumentFragment>
+#include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -171,6 +178,110 @@ QPoint centeredWindowPosOnActiveScreen(const QWidget *anchor,
         avail.top() + std::max(0, (avail.height() - win_size.height()) / 2));
 }
 
+struct SegmentBlockData final : public QTextBlockUserData {
+    int segment_index = -1;
+    bool is_header = false;
+    SegmentBlockData(int idx, bool hdr) : segment_index(idx), is_header(hdr) {}
+};
+
+int blockSegmentIndex(const QTextBlock &blk) {
+    if (!blk.isValid()) {
+        return -1;
+    }
+    if (const auto *data =
+            dynamic_cast<const SegmentBlockData *>(blk.userData())) {
+        return data->segment_index;
+    }
+    return -1;
+}
+
+bool isSegmentHeaderBlock(const QTextBlock &blk) {
+    if (!blk.isValid()) {
+        return false;
+    }
+    if (const auto *data =
+            dynamic_cast<const SegmentBlockData *>(blk.userData())) {
+        return data->is_header;
+    }
+    return false;
+}
+
+bool looksLikeMarkdownText(const QString &text) {
+    if (text.isEmpty()) {
+        return false;
+    }
+    if (text.contains(QStringLiteral("```")) ||
+        text.contains(QStringLiteral("~~~")) ||
+        text.contains(QLatin1Char('`')) ||
+        text.contains(QStringLiteral("**")) ||
+        text.contains(QStringLiteral("__")) ||
+        text.contains(QStringLiteral("]("))) {
+        return true;
+    }
+    static const QRegularExpression kLineMdRe(
+        QStringLiteral(R"((?:^|\n)\s{0,3}(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s|\|[^|\n]+\|))"));
+    return kLineMdRe.match(text).hasMatch();
+}
+
+QString buildResultMarkdownCss(const ThemeTokens &t) {
+    return QStringLiteral(
+               "p { margin-top: 2px; margin-bottom: 5px; }"
+               "h1, h2, h3, h4 { margin-top: 6px; margin-bottom: 4px; font-weight: 700; }"
+               "pre, code { background-color: %1; border-radius: 4px; "
+               "font-family: monospace; }"
+               "pre { padding: 6px 8px; margin: 4px 0px; white-space: pre-wrap; }"
+               "blockquote { border-left: 3px solid %2; margin: 4px 0px; "
+               "padding-left: 8px; color: %3; }"
+               "a { color: %2; }"
+               "table { border-collapse: collapse; margin: 4px 0px; }"
+               "th, td { border: 1px solid %4; padding: 3px 6px; }")
+        .arg(cssRgba(t.surface_elevated), t.accent.name(),
+             t.text_secondary.name(), cssRgba(t.border));
+}
+
+QString truncateClipboardCleanly(const QString &text, int max_chars, bool &was_capped) {
+    was_capped = false;
+    if (text.size() <= max_chars) {
+        return text;
+    }
+    was_capped = true;
+    int cut = max_chars;
+    if (cut > 0 && text.at(cut - 1).isHighSurrogate()) {
+        --cut;
+    }
+    const int min_keep = std::max(0, cut - 400);
+    int best = -1;
+    for (int i = cut - 1; i >= min_keep; --i) {
+        const QChar ch = text.at(i);
+        if (ch == QLatin1Char('\n') || ch == QStringLiteral("。").at(0) ||
+            ch == QLatin1Char('.') || ch == QStringLiteral("！").at(0) ||
+            ch == QLatin1Char('!') || ch == QStringLiteral("？").at(0) ||
+            ch == QLatin1Char('?')) {
+            best = i + 1;
+            break;
+        }
+        if (best < 0 && ch.isSpace()) {
+            best = i;
+        }
+    }
+    if (best > min_keep) {
+        cut = best;
+    }
+    return text.left(cut).trimmed();
+}
+
+QString makeSourcePreviewSnippet(const QString &src) {
+    QString flat = src.simplified();
+    if (flat.size() > 110) {
+        int cut = 110;
+        if (flat.at(cut - 1).isHighSurrogate()) {
+            --cut;
+        }
+        flat = flat.left(cut) + QStringLiteral("…");
+    }
+    return flat;
+}
+
 } // namespace
 
 FloatingWindow::FloatingWindow(QWidget *parent)
@@ -184,6 +295,7 @@ FloatingWindow::FloatingWindow(QWidget *parent)
     config_mgr_.ensureAndLoad();
     font_scale_ = std::clamp(config_mgr_.config().floating_font_scale, 80, 160);
     result_only_ = config_mgr_.config().floating_result_only;
+    render_markdown_ = config_mgr_.config().floating_render_markdown;
     translator_ = std::make_unique<AsyncTranslationEngine>(
         curlHttpTransport, config_mgr_.config().cache_size);
     translator_->reloadOfflineDictionaries(
@@ -395,6 +507,14 @@ QWidget *FloatingWindow::buildCardPage() {
                : "已关闭剪贴板实时监听");
     });
 
+    render_markdown_btn_ = makeIconToolBtn(
+        "MD",
+        "切换 Markdown 渲染视图 / 纯文本源码编辑（复制始终保留完整译文格式）",
+        true, header_bar_);
+    render_markdown_btn_->setFixedSize(28, 26);
+    connect(render_markdown_btn_, &QToolButton::toggled, this,
+            [this](bool on) { applyRenderMarkdownState(on, true); });
+
     result_only_btn_ = makeIconToolBtn(
         "◫", "仅译文模式：隐藏原文编辑框，配合剪贴板联动更紧凑 (Alt+M)", true,
         header_bar_);
@@ -426,6 +546,7 @@ QWidget *FloatingWindow::buildCardPage() {
 
     hdr->addWidget(read_clip_btn_);
     hdr->addWidget(watch_clip_btn_);
+    hdr->addWidget(render_markdown_btn_);
     hdr->addWidget(result_only_btn_);
     hdr->addWidget(hdr_sep);
     hdr->addWidget(pin_btn_);
@@ -549,8 +670,13 @@ QWidget *FloatingWindow::buildCardPage() {
         updateSourceCountLabel(source_edit_->toPlainText());
         scheduleTranslation(false);
     });
-    connect(source_edit_->verticalScrollBar(), &QScrollBar::valueChanged, this,
-            [this](int) { handleSourceScrollChanged(); });
+    connect(source_edit_, &QPlainTextEdit::selectionChanged, this, [this]() {
+        if (translate_sel_btn_) {
+            const bool has_sel =
+                !source_edit_->textCursor().selectedText().trimmed().isEmpty();
+            translate_sel_btn_->setVisible(has_sel && !result_only_);
+        }
+    });
     splitter_->addWidget(source_edit_);
 
     auto *bottom_pane = new QWidget(splitter_);
@@ -566,23 +692,55 @@ QWidget *FloatingWindow::buildCardPage() {
     segment_badge_->setObjectName("SegmentBadge");
     segment_badge_->hide();
 
+    segment_jump_combo_ = new QComboBox(bottom_pane);
+    segment_jump_combo_->setObjectName("HeaderCombo");
+    segment_jump_combo_->setToolTip("选择并定位到长文本的任意段落（点击即跳转并翻译该段）");
+    segment_jump_combo_->setMaximumWidth(128);
+    segment_jump_combo_->setCursor(Qt::PointingHandCursor);
+    setupOpaqueComboPopup(segment_jump_combo_);
+    segment_jump_combo_->hide();
+    connect(segment_jump_combo_, &QComboBox::currentIndexChanged, this,
+            [this](int idx) {
+                if (updating_seg_combo_ || idx < 0 ||
+                    idx >= static_cast<int>(segments_.size())) {
+                    return;
+                }
+                const size_t seg_idx = static_cast<size_t>(idx);
+                scrollToSegment(seg_idx);
+                if (!segments_[seg_idx].translated && !segments_[seg_idx].loading) {
+                    translateSegmentAt(seg_idx);
+                }
+            });
+
     char_count_label_ = new QLabel("0 字", bottom_pane);
     char_count_label_->setObjectName("CountPill");
     clear_btn_ = makeIconToolBtn("⌫", "清空输入内容", false, bottom_pane);
     clear_btn_->setFixedSize(24, 24);
     connect(clear_btn_, &QToolButton::clicked, this, &FloatingWindow::clearDraft);
 
+    translate_sel_btn_ = new QPushButton("✂ 译选区", bottom_pane);
+    translate_sel_btn_->setObjectName("CompactButton");
+    translate_sel_btn_->setToolTip("仅翻译上方原文框中当前选中的片段");
+    translate_sel_btn_->setCursor(Qt::PointingHandCursor);
+    translate_sel_btn_->hide();
+    connect(translate_sel_btn_, &QPushButton::clicked, this,
+            &FloatingWindow::translateSourceSelection);
+
     next_seg_btn_ = new QPushButton("⇣ 译下段", bottom_pane);
     next_seg_btn_->setObjectName("CompactButton");
-    next_seg_btn_->setToolTip("立即翻译下一段长文本（也可在结果框向下滚动触发）");
+    next_seg_btn_->setToolTip("翻译下一个未译段落（也可直接点击下方任意待译段落）");
     next_seg_btn_->setCursor(Qt::PointingHandCursor);
     next_seg_btn_->hide();
-    connect(next_seg_btn_, &QPushButton::clicked, this, [this]() {
-        maybeLoadNextSegmentOnScroll();
-        if (auto *sb = result_edit_->verticalScrollBar()) {
-            sb->setValue(sb->maximum());
-        }
-    });
+    connect(next_seg_btn_, &QPushButton::clicked, this,
+            [this]() { maybeLoadNextSegmentOnScroll(); });
+
+    translate_all_btn_ = new QPushButton("⏬ 译全篇", bottom_pane);
+    translate_all_btn_->setObjectName("CompactButton");
+    translate_all_btn_->setToolTip("在后台顺序补全所有剩余段落（不强制滚动，可随时自由阅读或修改）");
+    translate_all_btn_->setCursor(Qt::PointingHandCursor);
+    translate_all_btn_->hide();
+    connect(translate_all_btn_, &QPushButton::clicked, this,
+            &FloatingWindow::translateAllRemainingSegments);
 
     retranslate_btn_ = new QPushButton("↻ 再次翻译", bottom_pane);
     retranslate_btn_->setObjectName("RetryButton");
@@ -593,29 +751,53 @@ QWidget *FloatingWindow::buildCardPage() {
             &FloatingWindow::retranslateNow);
 
     mid_row->addWidget(segment_badge_);
+    mid_row->addWidget(segment_jump_combo_);
     mid_row->addWidget(char_count_label_);
     mid_row->addStretch(1);
     mid_row->addWidget(clear_btn_);
+    mid_row->addWidget(translate_sel_btn_);
     mid_row->addWidget(next_seg_btn_);
+    mid_row->addWidget(translate_all_btn_);
     mid_row->addWidget(retranslate_btn_);
     bottom_lay->addLayout(mid_row);
 
-    // Translation result box
-    result_edit_ = new QPlainTextEdit(bottom_pane);
+    // Translation result box (Markdown-capable & editable for refining complex passages)
+    result_edit_ = new QTextEdit(bottom_pane);
     result_edit_->setObjectName("CardResult");
-    result_edit_->setReadOnly(true);
-    result_edit_->setPlaceholderText("实时译文将显示在这里…");
+    result_edit_->setReadOnly(false);
+    result_edit_->setAcceptRichText(false);
+    result_edit_->setPlaceholderText("实时译文将显示在这里（支持 Markdown 渲染与直接修改）…");
     result_edit_->setMinimumHeight(56);
     result_edit_->installEventFilter(this);
     result_edit_->viewport()->installEventFilter(this);
-    connect(result_edit_->verticalScrollBar(), &QScrollBar::valueChanged, this,
-            [this](int val) {
-                auto *sb = result_edit_->verticalScrollBar();
-                if (sb && sb->maximum() > 0 && val >= sb->maximum() - 36 &&
-                    isVisible() && stack_->currentWidget() == card_page_) {
-                    maybeLoadNextSegmentOnScroll();
-                }
-            });
+    connect(result_edit_, &QTextEdit::textChanged, this,
+            &FloatingWindow::onResultTextEdited);
+    if (QScrollBar *res_sb = result_edit_->verticalScrollBar()) {
+        connect(res_sb, &QScrollBar::valueChanged, this, [this, res_sb](int val) {
+            if (updating_result_doc_ || programmatic_result_scroll_) {
+                return;
+            }
+            result_stick_to_bottom_ =
+                (res_sb->maximum() > 0) && (val >= res_sb->maximum() - 16);
+        });
+        connect(res_sb, &QScrollBar::sliderMoved, this, [this, res_sb](int pos) {
+            if (updating_result_doc_ || programmatic_result_scroll_) {
+                return;
+            }
+            result_stick_to_bottom_ =
+                (res_sb->maximum() > 0) && (pos >= res_sb->maximum() - 16);
+        });
+        connect(res_sb, &QScrollBar::rangeChanged, this,
+                [this, res_sb](int, int max_val) {
+                    if (result_stick_to_bottom_ && !updating_result_doc_ &&
+                        !programmatic_result_scroll_ && !res_sb->isSliderDown() &&
+                        max_val > 0 && res_sb->value() < max_val) {
+                        programmatic_result_scroll_ = true;
+                        res_sb->setValue(max_val);
+                        programmatic_result_scroll_ = false;
+                    }
+                });
+    }
     bottom_lay->addWidget(result_edit_, 1);
 
     splitter_->addWidget(bottom_pane);
@@ -782,7 +964,7 @@ void FloatingWindow::applyTheme() {
         "QPlainTextEdit#CardEditor:focus {"
         "  border: 1.5px solid %4;"
         "}"
-        "QPlainTextEdit#CardResult {"
+        "QTextEdit#CardResult {"
         "  background: %15;"
         "  color: %3;"
         "  border: 1px solid %2;"
@@ -864,6 +1046,16 @@ void FloatingWindow::applyTheme() {
     applyOpaqueComboTheme(source_combo_, t);
     applyOpaqueComboTheme(target_combo_, t);
     applyOpaqueComboTheme(preset_combo_, t);
+    if (segment_jump_combo_) {
+        applyOpaqueComboTheme(segment_jump_combo_, t);
+    }
+    result_md_css_ = buildResultMarkdownCss(t);
+    if (result_edit_ && result_edit_->document()) {
+        result_edit_->document()->setDefaultStyleSheet(result_md_css_);
+        if (!segments_.empty()) {
+            rebuildResultDocument();
+        }
+    }
     if (settings_view_) {
         settings_view_->applyTheme();
     }
@@ -914,6 +1106,7 @@ void FloatingWindow::applyConfigToUi(const ShadowConfig &cfg) {
     }
     applyResultOnlyState(cfg.floating_result_only, false,
                          isVisible() && stack_->currentWidget() == card_page_);
+    applyRenderMarkdownState(cfg.floating_render_markdown, false);
     applyPinnedState(cfg.floating_pinned, false);
     updateFloatingToggleShortcuts(cfg.floating_hotkey);
     settings_view_->setConfig(cfg);
@@ -921,6 +1114,12 @@ void FloatingWindow::applyConfigToUi(const ShadowConfig &cfg) {
     translator_->reloadOfflineDictionaries(cfg.effectiveOfflineDicts());
     if (ty_mgr_) {
         ty_mgr_->setIdleUnloadSeconds(cfg.hymt_idle_unload_sec);
+        const QString default_var =
+            normalizeTyVariant(QString::fromStdString(cfg.hymt_variant));
+        const QString model_id = tyModelSpec(default_var).model_name;
+        ty_mgr_->configureApiWake(
+            cfg.hymt_allow_api_wake, cfg.hymt_port, model_id,
+            [this]() { wakeLocalTyServer(false); });
         if (isPopupActiveOnScreen()) {
             maybePrewarmLocalTyServer();
         }
@@ -1005,6 +1204,8 @@ void FloatingWindow::handleInitialAction(const QString &action) {
         ShowSettings();
     } else if (action == "--sync-orb") {
         SyncOrb();
+    } else if (action == "--standby") {
+        Standby();
     } else if (action == "--wake-ty") {
         WakeTy();
     } else if (action == "--reset") {
@@ -1051,59 +1252,103 @@ void FloatingWindow::ShowSettings() {
 }
 
 void FloatingWindow::SyncOrb() {
-    config_mgr_.reloadIfModified();
-    applyConfigToUi(config_mgr_.config());
+    if (config_mgr_.reloadIfModified()) {
+        applyConfigToUi(config_mgr_.config());
+    }
     const auto &cfg = config_mgr_.config();
-    if (!isVisible() && !(cfg.floating_enabled && cfg.floating_show_orb)) {
+    const bool keep_for_ty =
+        ty_mgr_ &&
+        (ty_mgr_->isApiWakeListening() || ty_mgr_->isManagedProcessRunning());
+    if (!isVisible() && !(cfg.floating_enabled && cfg.floating_show_orb) &&
+        !keep_for_ty) {
+        qApp->quit();
+    }
+}
+
+void FloatingWindow::Standby() {
+    if (config_mgr_.reloadIfModified()) {
+        applyConfigToUi(config_mgr_.config());
+    }
+    const auto &cfg = config_mgr_.config();
+    const bool keep_for_ty =
+        ty_mgr_ &&
+        (ty_mgr_->isApiWakeListening() || ty_mgr_->isManagedProcessRunning());
+    if (!isVisible() && !(cfg.floating_enabled && cfg.floating_show_orb) &&
+        !keep_for_ty) {
         qApp->quit();
     }
 }
 
 namespace {
 
+QString resolveWakeTyVariant(const ShadowConfig &cfg) {
+    const Preset *target_preset = cfg.findPreset(cfg.active_preset);
+    QString ty_v =
+        target_preset ? inferTyVariantForPreset(*target_preset, cfg.hymt_port)
+                      : QString();
+    if (ty_v.isEmpty()) {
+        for (const auto &p : cfg.presets) {
+            ty_v = inferTyVariantForPreset(p, cfg.hymt_port);
+            if (!ty_v.isEmpty()) {
+                break;
+            }
+        }
+    }
+    if (ty_v.isEmpty()) {
+        ty_v = normalizeTyVariant(QString::fromStdString(cfg.hymt_variant));
+    }
+    return ty_v;
+}
+
 bool ensureTyServerWarm(const ShadowConfig &cfg, TyModelManager *ty_mgr,
                         const QString &ty_v) {
     if (!ty_mgr || ty_v.isEmpty()) {
         return false;
     }
-    const QString bin = resolvedTyServerBinary(cfg);
+    const QString bin = resolvedTyRuntimeBinary(cfg, ty_v);
+    const QString backend = resolvedTyRuntimeBackend(cfg, ty_v);
     const QString mdl = resolvedTyModelPath(cfg, ty_v);
     if (!QFileInfo::exists(bin) || !QFileInfo::exists(mdl)) {
         return false;
     }
-    if (ty_mgr->isReadyFor(ty_v, mdl, cfg.hymt_port,
-                           QString::fromStdString(cfg.hymt_backend))) {
+    if (ty_mgr->isReadyFor(ty_v, mdl, cfg.hymt_port, backend)) {
+        if (ty_mgr->state() == TyModelManager::ServerState::ExternalRunning) {
+            ty_mgr->probeHealthOnce(cfg.hymt_port);
+        }
         ty_mgr->markActivity();
         return true;
     }
     return ty_mgr->startServer(bin, ty_v, mdl, cfg.hymt_port, cfg.hymt_threads,
-                               QString::fromStdString(cfg.hymt_backend));
+                               backend);
 }
 
 } // namespace
 
-void FloatingWindow::WakeTy() {
-    config_mgr_.reloadIfModified();
-    applyConfigToUi(config_mgr_.config());
-    const auto &cfg = config_mgr_.config();
-    if (ty_mgr_ && cfg.hymt_auto_start) {
-        const Preset *target_preset = cfg.findPreset(cfg.active_preset);
-        QString ty_v =
-            target_preset ? inferTyVariantForPreset(*target_preset, cfg.hymt_port)
-                          : QString();
-        if (ty_v.isEmpty()) {
-            for (const auto &p : cfg.presets) {
-                ty_v = inferTyVariantForPreset(p, cfg.hymt_port);
-                if (!ty_v.isEmpty()) {
-                    break;
-                }
-            }
-        }
-        ensureTyServerWarm(cfg, ty_mgr_.get(), ty_v);
+void FloatingWindow::wakeLocalTyServer(bool require_auto_start) {
+    if (config_mgr_.reloadIfModified()) {
+        applyConfigToUi(config_mgr_.config());
     }
+    const auto &cfg = config_mgr_.config();
+    if (!ty_mgr_) {
+        return;
+    }
+    if (require_auto_start && !cfg.hymt_auto_start) {
+        return;
+    }
+    if (!require_auto_start && !cfg.hymt_auto_start && !cfg.hymt_allow_api_wake) {
+        return;
+    }
+    const QString ty_v = resolveWakeTyVariant(cfg);
+    ensureTyServerWarm(cfg, ty_mgr_.get(), ty_v);
+}
+
+void FloatingWindow::WakeTy() {
+    wakeLocalTyServer(false);
+    const auto &cfg = config_mgr_.config();
     const bool ty_active =
         ty_mgr_ &&
-        (ty_mgr_->state() == TyModelManager::ServerState::Starting ||
+        (ty_mgr_->isApiWakeListening() ||
+         ty_mgr_->state() == TyModelManager::ServerState::Starting ||
          ty_mgr_->state() == TyModelManager::ServerState::Running ||
          ty_mgr_->state() == TyModelManager::ServerState::ExternalRunning);
     if (!ty_active && !isVisible() &&
@@ -1371,15 +1616,13 @@ void FloatingWindow::applyClipboardText(const QString &text, bool force) {
                    stack_->currentWidget() != card_page_)) {
         return;
     }
-    QString clip = text.trimmed();
+    bool was_capped = false;
+    QString clip = truncateClipboardCleanly(text.trimmed(), 200000, was_capped);
     if (clip.isEmpty()) {
         if (force) {
             status_label_->setText("剪贴板为空，请直接输入文本");
         }
         return;
-    }
-    if (clip.size() > 200000) {
-        clip.truncate(200000);
     }
 
     const bool has_existing = !source_edit_->toPlainText().trimmed().isEmpty();
@@ -1399,6 +1642,9 @@ void FloatingWindow::applyClipboardText(const QString &text, bool force) {
     source_edit_->blockSignals(false);
     updateSourceCountLabel(clip);
     scheduleTranslation(true);
+    if (was_capped && status_label_) {
+        status_label_->setText("⚠ 剪贴板文本过长，已按句界安全截取前 20 万字符");
+    }
 }
 
 void FloatingWindow::onClipboardAvoided(ClipboardAvoidReason reason, bool force) {
@@ -1447,9 +1693,18 @@ void FloatingWindow::scheduleTranslation(bool immediate) {
         last_split_context_key_.clear();
         current_translation_.clear();
         last_translation_failed_ = false;
+        result_stick_to_bottom_ = false;
+        updating_result_doc_ = true;
         result_edit_->clear();
+        updating_result_doc_ = false;
         segment_badge_->hide();
+        if (segment_jump_combo_) {
+            segment_jump_combo_->hide();
+        }
         next_seg_btn_->hide();
+        if (translate_all_btn_) {
+            translate_all_btn_->hide();
+        }
         retranslate_btn_->setEnabled(false);
         setRetryHighlight(false);
         reverse_btn_->setEnabled(false);
@@ -1511,6 +1766,15 @@ void FloatingWindow::dispatchTranslation(bool immediate, bool bypass_cache) {
     if (text.empty()) {
         return;
     }
+    dispatchTextTranslation(text, immediate, bypass_cache);
+}
+
+void FloatingWindow::dispatchTextTranslation(const std::string &text,
+                                             bool immediate,
+                                             bool bypass_cache) {
+    if (text.empty()) {
+        return;
+    }
 
     updateDirectionBadge();
     retranslate_btn_->setEnabled(true);
@@ -1524,10 +1788,14 @@ void FloatingWindow::dispatchTranslation(bool immediate, bool bypass_cache) {
     last_effective_source_ = eff_src;
     last_effective_target_ = eff_tgt;
 
+    const Preset *active_p = cfg.findPreset(preset_id);
+    const bool is_local_ty =
+        active_p && !inferTyVariantForPreset(*active_p, cfg.hymt_port).isEmpty();
     const size_t max_chars =
         static_cast<size_t>(std::clamp(cfg.floating_segment_chars, 150, 4000));
+    const size_t max_est_tokens = is_local_ty ? 1600 : 0;
     std::vector<std::string> chunks =
-        splitTextIntoScrollChunks(text, max_chars);
+        splitTextIntoScrollChunks(text, max_chars, max_est_tokens);
     if (chunks.empty()) {
         return;
     }
@@ -1537,22 +1805,26 @@ void FloatingWindow::dispatchTranslation(bool immediate, bool bypass_cache) {
     const bool same_context =
         (!bypass_cache && context_key == last_split_context_key_);
     last_split_context_key_ = context_key;
+    if (!same_context) {
+        result_stick_to_bottom_ = false;
+    }
 
     std::vector<TranslationSegment> next_segments;
     next_segments.reserve(chunks.size());
-    int highest_loaded = 0;
     for (size_t i = 0; i < chunks.size(); ++i) {
         TranslationSegment seg;
         seg.source = QString::fromStdString(chunks[i]);
         if (same_context && i < segments_.size() &&
             segments_[i].source == seg.source &&
-            (segments_[i].translated || segments_[i].failed)) {
+            (segments_[i].translated || segments_[i].failed ||
+             segments_[i].user_edited)) {
             seg.translation = segments_[i].translation;
             seg.translated = segments_[i].translated;
             seg.failed = segments_[i].failed;
             seg.from_offline = segments_[i].from_offline;
+            seg.user_edited = segments_[i].user_edited;
+            seg.truncated = segments_[i].truncated;
             seg.error = segments_[i].error;
-            highest_loaded = static_cast<int>(i);
         }
         next_segments.push_back(std::move(seg));
     }
@@ -1568,34 +1840,37 @@ void FloatingWindow::dispatchTranslation(bool immediate, bool bypass_cache) {
 
     if (bypass_cache) {
         bool queued_failed_only = false;
-        for (int i = 0; i <= highest_loaded && i < static_cast<int>(segments_.size());
-             ++i) {
+        for (size_t i = 0; i < segments_.size(); ++i) {
             if (segments_[i].failed) {
                 segments_[i].failed = false;
                 segments_[i].error.clear();
-                segment_queue_.push_back(static_cast<size_t>(i));
+                segment_queue_.push_back(i);
                 queued_failed_only = true;
             }
         }
         if (!queued_failed_only) {
-            for (int i = 0;
-                 i <= highest_loaded && i < static_cast<int>(segments_.size()); ++i) {
+            for (size_t i = 0; i < segments_.size(); ++i) {
                 segments_[i].translated = false;
                 segments_[i].failed = false;
+                segments_[i].user_edited = false;
+                segments_[i].truncated = false;
                 segments_[i].error.clear();
-                segment_queue_.push_back(static_cast<size_t>(i));
+                segment_queue_.push_back(i);
             }
         }
     } else {
-        for (int i = 0; i <= highest_loaded && i < static_cast<int>(segments_.size());
-             ++i) {
-            if (!segments_[i].translated) {
-                segment_queue_.push_back(static_cast<size_t>(i));
+        // Continue sequentially across all segments by default without
+        // stopping after segment 0.
+        for (size_t i = 0; i < segments_.size(); ++i) {
+            if (!segments_[i].translated && !segments_[i].user_edited) {
+                segment_queue_.push_back(i);
             }
         }
     }
 
-    renderSegmentedResult();
+    rebuildResultDocument();
+    updateResultStatusAndButtons();
+    refreshSegmentJumpCombo();
     if (!segment_queue_.empty()) {
         pumpNextSegmentTranslation(immediate);
     }
@@ -1634,19 +1909,20 @@ void FloatingWindow::pumpNextSegmentTranslation(bool immediate) {
 
     const QString ty_variant = inferTyVariantForPreset(preset, cfg.hymt_port);
     if (!ty_variant.isEmpty() && cfg.hymt_auto_start && ty_mgr_) {
-        const QString bin = resolvedTyServerBinary(cfg);
+        const QString bin = resolvedTyRuntimeBinary(cfg, ty_variant);
+        const QString backend = resolvedTyRuntimeBackend(cfg, ty_variant);
         const QString mdl = resolvedTyModelPath(cfg, ty_variant);
-        if (!ty_mgr_->isReadyFor(ty_variant, mdl, cfg.hymt_port,
-                                 QString::fromStdString(cfg.hymt_backend))) {
+        if (!ty_mgr_->isReadyFor(ty_variant, mdl, cfg.hymt_port, backend)) {
             if (!ty_mgr_->startServer(bin, ty_variant, mdl, cfg.hymt_port,
-                                      cfg.hymt_threads,
-                                      QString::fromStdString(cfg.hymt_backend))) {
+                                      cfg.hymt_threads, backend)) {
                 setPopupTyBusy(false);
                 segments_[seg_idx].loading = false;
                 segments_[seg_idx].failed = true;
                 segments_[seg_idx].error = ty_mgr_->statusMessage();
-                active_segment_idx_ = static_cast<int>(seg_idx);
-                renderSegmentedResult();
+                active_segment_idx_ = -1;
+                updateSegmentInResultDoc(seg_idx);
+                updateResultStatusAndButtons();
+                refreshSegmentJumpCombo();
                 setRetryHighlight(true);
                 if (status_label_) {
                     status_label_->setText(
@@ -1676,13 +1952,17 @@ void FloatingWindow::pumpNextSegmentTranslation(bool immediate) {
 
     segments_[seg_idx].loading = true;
     segments_[seg_idx].failed = false;
+    segments_[seg_idx].user_edited = false;
+    segments_[seg_idx].truncated = false;
     segments_[seg_idx].error.clear();
     if (queue_bypass_cache_) {
         segments_[seg_idx].translation.clear();
         segments_[seg_idx].translated = false;
     }
     active_segment_idx_ = static_cast<int>(seg_idx);
-    renderSegmentedResult();
+    updateSegmentInResultDoc(seg_idx);
+    updateResultStatusAndButtons();
+    refreshSegmentJumpCombo();
 
     const uint64_t rev = ++active_revision_;
     if (segments_.size() > 1) {
@@ -1739,26 +2019,37 @@ void FloatingWindow::pumpNextSegmentTranslation(bool immediate) {
                     }
                     auto &seg = self->segments_[seg_idx];
                     if (!res.is_final) {
-                        seg.translation = QString::fromStdString(res.translated_text);
-                        self->renderSegmentedResult();
+                        if (!seg.user_edited) {
+                            seg.translation =
+                                QString::fromStdString(res.translated_text);
+                            self->updateSegmentInResultDoc(seg_idx);
+                            self->updateResultStatusAndButtons();
+                        }
                         return;
                     }
 
                     seg.loading = false;
                     self->active_segment_idx_ = -1;
-                    if (res.ok) {
-                        seg.translated = true;
-                        seg.failed = false;
-                        seg.from_offline = res.from_offline_dict;
-                        seg.error.clear();
-                        seg.translation = QString::fromStdString(res.translated_text);
-                    } else {
-                        seg.translated = false;
-                        seg.failed = true;
-                        seg.from_offline = false;
-                        seg.error = QString::fromStdString(res.error_message);
+                    if (!seg.user_edited) {
+                        if (res.ok) {
+                            seg.translated = true;
+                            seg.failed = false;
+                            seg.from_offline = res.from_offline_dict;
+                            seg.truncated = res.truncated;
+                            seg.error.clear();
+                            seg.translation =
+                                QString::fromStdString(res.translated_text);
+                        } else {
+                            seg.translated = false;
+                            seg.failed = true;
+                            seg.from_offline = false;
+                            seg.truncated = false;
+                            seg.error = QString::fromStdString(res.error_message);
+                        }
+                        self->updateSegmentInResultDoc(seg_idx);
                     }
-                    self->renderSegmentedResult();
+                    self->updateResultStatusAndButtons();
+                    self->refreshSegmentJumpCombo();
                     if (!self->segment_queue_.empty()) {
                         self->pumpNextSegmentTranslation(true);
                     } else {
@@ -1778,52 +2069,457 @@ void FloatingWindow::maybeLoadNextSegmentOnScroll() {
     if (next_idx < 0) {
         return;
     }
-    segment_queue_.push_back(static_cast<size_t>(next_idx));
-    queue_bypass_cache_ = false;
-    pumpNextSegmentTranslation(true);
+    translateSegmentAt(static_cast<size_t>(next_idx), false);
 }
 
 void FloatingWindow::handleSourceScrollChanged() {
-    if (result_only_ || segments_.size() <= 1 || active_segment_idx_ >= 0 ||
-        !segment_queue_.empty()) {
+    // Intentionally a no-op: never force sequential translation when scrolling.
+}
+
+void FloatingWindow::translateSegmentAt(size_t seg_idx, bool bypass_cache) {
+    if (seg_idx >= segments_.size()) {
         return;
     }
-    auto *sb = source_edit_->verticalScrollBar();
-    if (!sb || sb->maximum() <= 0) {
+    if (active_segment_idx_ == static_cast<int>(seg_idx) && !bypass_cache) {
         return;
     }
-    const double ratio =
-        static_cast<double>(sb->value()) / static_cast<double>(sb->maximum());
-    const int target_idx = std::min<int>(
-        static_cast<int>(segments_.size()) - 1,
-        static_cast<int>(ratio * static_cast<double>(segments_.size())));
-    const int next_idx = firstUntranslatedSegmentIndex();
-    if (next_idx >= 0 && next_idx <= target_idx) {
-        maybeLoadNextSegmentOnScroll();
+
+    // If another segment is currently in-flight, cancel it cleanly so the user's
+    // chosen location translates immediately without waiting, and re-queue the
+    // interrupted segment so background translation continues without gaps.
+    if (active_segment_idx_ >= 0) {
+        const size_t prev_idx = static_cast<size_t>(active_segment_idx_);
+        ++active_revision_;
+        translator_->cancelAll();
+        active_segment_idx_ = -1;
+        if (prev_idx < segments_.size() && segments_[prev_idx].loading) {
+            segments_[prev_idx].loading = false;
+            if (prev_idx != seg_idx && !segments_[prev_idx].translated &&
+                !segments_[prev_idx].user_edited &&
+                !segments_[prev_idx].failed) {
+                segments_[prev_idx].translation.clear();
+                if (std::find(segment_queue_.begin(), segment_queue_.end(),
+                              prev_idx) == segment_queue_.end()) {
+                    segment_queue_.push_back(prev_idx);
+                }
+            }
+            updateSegmentInResultDoc(prev_idx);
+        }
+    }
+
+    segment_queue_.erase(
+        std::remove(segment_queue_.begin(), segment_queue_.end(), seg_idx),
+        segment_queue_.end());
+    segments_[seg_idx].failed = false;
+    segments_[seg_idx].user_edited = false;
+    segments_[seg_idx].error.clear();
+    segment_queue_.push_front(seg_idx);
+    queue_bypass_cache_ = bypass_cache;
+    pumpNextSegmentTranslation(true);
+}
+
+void FloatingWindow::translateAllRemainingSegments() {
+    if (segments_.size() <= 1) {
+        return;
+    }
+    for (size_t i = 0; i < segments_.size(); ++i) {
+        if (!segments_[i].translated && !segments_[i].loading &&
+            !segments_[i].user_edited &&
+            static_cast<int>(i) != active_segment_idx_) {
+            if (std::find(segment_queue_.begin(), segment_queue_.end(), i) ==
+                segment_queue_.end()) {
+                segment_queue_.push_back(i);
+            }
+        }
+    }
+    queue_bypass_cache_ = false;
+    updateResultStatusAndButtons();
+    if (active_segment_idx_ < 0 && !segment_queue_.empty()) {
+        pumpNextSegmentTranslation(true);
     }
 }
 
-void FloatingWindow::renderSegmentedResult() {
+void FloatingWindow::translateSourceSelection() {
+    if (!source_edit_) {
+        return;
+    }
+    QString sel = source_edit_->textCursor().selectedText();
+    sel.replace(QChar(0x2029), QLatin1Char('\n'));
+    const std::string trimmed = sel.trimmed().toStdString();
+    if (trimmed.empty()) {
+        return;
+    }
+    dispatchTextTranslation(trimmed, true, false);
+}
+
+void FloatingWindow::scrollToSegment(size_t seg_idx) {
+    if (!result_edit_ || !result_edit_->document()) {
+        return;
+    }
+    QTextDocument *doc = result_edit_->document();
+    for (QTextBlock blk = doc->begin(); blk.isValid(); blk = blk.next()) {
+        if (blockSegmentIndex(blk) == static_cast<int>(seg_idx)) {
+            QTextCursor cur(blk);
+            programmatic_result_scroll_ = true;
+            result_edit_->setTextCursor(cur);
+            result_edit_->ensureCursorVisible();
+            programmatic_result_scroll_ = false;
+            if (QScrollBar *sb = result_edit_->verticalScrollBar()) {
+                result_stick_to_bottom_ =
+                    (sb->maximum() > 0) && (sb->value() >= sb->maximum() - 16);
+            }
+            return;
+        }
+    }
+}
+
+void FloatingWindow::refreshSegmentJumpCombo() {
+    if (!segment_jump_combo_) {
+        return;
+    }
+    if (segments_.size() <= 1) {
+        segment_jump_combo_->hide();
+        return;
+    }
+    updating_seg_combo_ = true;
+    const int prev_idx = segment_jump_combo_->currentIndex();
+    segment_jump_combo_->clear();
+    for (size_t i = 0; i < segments_.size(); ++i) {
+        const auto &s = segments_[i];
+        QString icon = QStringLiteral("○");
+        if (s.loading) {
+            icon = QStringLiteral("⏳");
+        } else if (s.failed) {
+            icon = QStringLiteral("✕");
+        } else if (s.user_edited) {
+            icon = QStringLiteral("✎");
+        } else if (s.translated) {
+            icon = QStringLiteral("✓");
+        }
+        segment_jump_combo_->addItem(
+            QStringLiteral("第 %1/%2 段 %3")
+                .arg(i + 1)
+                .arg(segments_.size())
+                .arg(icon));
+    }
+    if (prev_idx >= 0 && prev_idx < segment_jump_combo_->count()) {
+        segment_jump_combo_->setCurrentIndex(prev_idx);
+    } else if (active_segment_idx_ >= 0 &&
+               active_segment_idx_ < segment_jump_combo_->count()) {
+        segment_jump_combo_->setCurrentIndex(active_segment_idx_);
+    }
+    segment_jump_combo_->show();
+    updating_seg_combo_ = false;
+}
+
+void FloatingWindow::applyResultScrollPosition(bool stick_to_bottom,
+                                               int prev_scroll) {
+    if (!result_edit_) {
+        return;
+    }
+    QScrollBar *sb = result_edit_->verticalScrollBar();
+    if (!sb) {
+        return;
+    }
+    programmatic_result_scroll_ = true;
+    if (stick_to_bottom) {
+        if (sb->maximum() > 0) {
+            sb->setValue(sb->maximum());
+        }
+    } else if (!sb->isSliderDown()) {
+        sb->setValue(std::min(prev_scroll, sb->maximum()));
+    }
+    programmatic_result_scroll_ = false;
+}
+
+void FloatingWindow::rebuildResultDocument() {
+    if (!result_edit_ || !result_edit_->document()) {
+        return;
+    }
+    QScrollBar *sb = result_edit_->verticalScrollBar();
+    const int prev_scroll =
+        sb ? (sb->isSliderDown() ? sb->sliderPosition() : sb->value()) : 0;
+    const bool stick_to_bottom =
+        result_stick_to_bottom_ ||
+        (sb && sb->maximum() > 0 && prev_scroll >= sb->maximum() - 16);
+    result_stick_to_bottom_ = stick_to_bottom;
+    const QTextCursor prev_cur = result_edit_->textCursor();
+    const bool had_sel = prev_cur.hasSelection();
+    const int prev_anchor = prev_cur.anchor();
+    const int prev_pos = prev_cur.position();
+
+    updating_result_doc_ = true;
+    QTextDocument *doc = result_edit_->document();
+    doc->clear();
+    doc->setDefaultStyleSheet(result_md_css_);
+
+    if (segments_.empty()) {
+        updating_result_doc_ = false;
+        return;
+    }
+
+    const ThemeTokens t = resolveThemeTokens();
+    const int hdr_px = std::max(10, qRound(10.5 * font_scale_ / 100.0));
+    QTextCharFormat normal_fmt;
+    normal_fmt.setForeground(t.text_primary);
+    QTextCharFormat muted_fmt;
+    muted_fmt.setForeground(t.text_secondary);
+    QTextCharFormat err_fmt;
+    err_fmt.setForeground(QColor(239, 68, 68));
+
+    auto write_segment = [&](QTextCursor &cur, size_t idx, bool with_header) {
+        const auto &seg = segments_[idx];
+        if (with_header) {
+            QTextCharFormat hdr_fmt;
+            hdr_fmt.setFontPointSize(hdr_px);
+            hdr_fmt.setFontWeight(QFont::DemiBold);
+            QString hdr_text;
+            if (seg.loading) {
+                hdr_fmt.setForeground(t.accent);
+                hdr_text = QStringLiteral("⏳ 第 %1/%2 段 · 翻译中…")
+                               .arg(idx + 1)
+                               .arg(segments_.size());
+            } else if (seg.failed) {
+                hdr_fmt.setForeground(QColor(239, 68, 68));
+                hdr_text = QStringLiteral("❌ 第 %1/%2 段 · 失败（点击此处重试）")
+                               .arg(idx + 1)
+                               .arg(segments_.size());
+            } else if (seg.translated || seg.user_edited) {
+                hdr_fmt.setForeground(t.accent);
+                hdr_text = QStringLiteral("── 第 %1/%2 段 · 已译%3%4 ──")
+                               .arg(idx + 1)
+                               .arg(segments_.size())
+                               .arg(seg.user_edited ? QStringLiteral(" · 已修改")
+                                                    : QString())
+                               .arg(seg.truncated ? QStringLiteral(" · 长度受限")
+                                                  : QString());
+            } else {
+                hdr_fmt.setForeground(t.text_secondary);
+                hdr_text = QStringLiteral("▸ 第 %1/%2 段 · 待译（点击此处定位并翻译）")
+                               .arg(idx + 1)
+                               .arg(segments_.size());
+            }
+            const int hdr_pos = cur.position();
+            cur.insertText(hdr_text, hdr_fmt);
+            doc->findBlock(hdr_pos).setUserData(
+                new SegmentBlockData(static_cast<int>(idx), true));
+            cur.insertBlock();
+        }
+
+        const int body_start_pos = cur.position();
+        if (seg.translated || seg.user_edited ||
+            (seg.loading && !seg.translation.isEmpty())) {
+            if (render_markdown_ && looksLikeMarkdownText(seg.translation)) {
+                QTextDocument tmp;
+                tmp.setDefaultFont(result_edit_->font());
+                tmp.setDefaultStyleSheet(result_md_css_);
+                tmp.setMarkdown(seg.translation, QTextDocument::MarkdownDialectGitHub);
+                cur.insertFragment(QTextDocumentFragment(&tmp));
+            } else {
+                cur.insertText(seg.translation, normal_fmt);
+            }
+        } else if (seg.loading) {
+            cur.insertText(QStringLiteral("正在翻译此段…"), muted_fmt);
+        } else if (seg.failed) {
+            cur.insertText(QStringLiteral("翻译失败: %1").arg(seg.error), err_fmt);
+        } else {
+            cur.insertText(makeSourcePreviewSnippet(seg.source), muted_fmt);
+        }
+
+        const QTextBlock end_blk = cur.block();
+        for (QTextBlock b = doc->findBlock(body_start_pos); b.isValid();
+             b = b.next()) {
+            b.setUserData(new SegmentBlockData(static_cast<int>(idx), false));
+            if (b == end_blk) {
+                break;
+            }
+        }
+    };
+
+    if (segments_.size() == 1) {
+        const auto &seg = segments_.front();
+        if (!(seg.loading && seg.translation.isEmpty())) {
+            QTextCursor cur(doc);
+            write_segment(cur, 0, false);
+        }
+    } else {
+        QTextCursor cur(doc);
+        for (size_t i = 0; i < segments_.size(); ++i) {
+            if (i > 0) {
+                cur.insertBlock();
+            }
+            write_segment(cur, i, true);
+        }
+    }
+
+    if (segments_.size() == 1 && had_sel && !segments_.front().user_edited) {
+        const int max_pos = std::max(0, doc->characterCount() - 1);
+        QTextCursor restored(doc);
+        restored.setPosition(std::clamp(prev_anchor, 0, max_pos));
+        restored.setPosition(std::clamp(prev_pos, 0, max_pos),
+                             QTextCursor::KeepAnchor);
+        result_edit_->setTextCursor(restored);
+    }
+
+    updating_result_doc_ = false;
+    applyResultScrollPosition(stick_to_bottom, prev_scroll);
+}
+
+void FloatingWindow::updateSegmentInResultDoc(size_t seg_idx) {
+    if (!result_edit_ || !result_edit_->document() ||
+        seg_idx >= segments_.size()) {
+        return;
+    }
+    if (segments_.size() == 1) {
+        if (!segments_.front().user_edited) {
+            rebuildResultDocument();
+        }
+        return;
+    }
+
+    QTextDocument *doc = result_edit_->document();
+    QTextBlock first_blk;
+    QTextBlock last_blk;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        if (blockSegmentIndex(b) == static_cast<int>(seg_idx)) {
+            if (!first_blk.isValid()) {
+                first_blk = b;
+            }
+            last_blk = b;
+        } else if (first_blk.isValid()) {
+            break;
+        }
+    }
+    if (!first_blk.isValid() || !last_blk.isValid()) {
+        rebuildResultDocument();
+        return;
+    }
+
+    QScrollBar *sb = result_edit_->verticalScrollBar();
+    const int prev_scroll =
+        sb ? (sb->isSliderDown() ? sb->sliderPosition() : sb->value()) : 0;
+    const bool stick_to_bottom =
+        result_stick_to_bottom_ ||
+        (sb && sb->maximum() > 0 && prev_scroll >= sb->maximum() - 16);
+    result_stick_to_bottom_ = stick_to_bottom;
+
+    const ThemeTokens t = resolveThemeTokens();
+    const int hdr_px = std::max(10, qRound(10.5 * font_scale_ / 100.0));
+    QTextCharFormat normal_fmt;
+    normal_fmt.setForeground(t.text_primary);
+    QTextCharFormat muted_fmt;
+    muted_fmt.setForeground(t.text_secondary);
+    QTextCharFormat err_fmt;
+    err_fmt.setForeground(QColor(239, 68, 68));
+
+    const int range_start = first_blk.position();
+    const int range_end =
+        std::max(range_start, last_blk.position() + last_blk.length() - 1);
+
+    updating_result_doc_ = true;
+    QTextCursor edit_cur(doc);
+    edit_cur.setPosition(range_start);
+    edit_cur.setPosition(range_end, QTextCursor::KeepAnchor);
+    edit_cur.beginEditBlock();
+    edit_cur.removeSelectedText();
+
+    const auto &seg = segments_[seg_idx];
+    QTextCharFormat hdr_fmt;
+    hdr_fmt.setFontPointSize(hdr_px);
+    hdr_fmt.setFontWeight(QFont::DemiBold);
+    QString hdr_text;
+    if (seg.loading) {
+        hdr_fmt.setForeground(t.accent);
+        hdr_text = QStringLiteral("⏳ 第 %1/%2 段 · 翻译中…")
+                       .arg(seg_idx + 1)
+                       .arg(segments_.size());
+    } else if (seg.failed) {
+        hdr_fmt.setForeground(QColor(239, 68, 68));
+        hdr_text = QStringLiteral("❌ 第 %1/%2 段 · 失败（点击此处重试）")
+                       .arg(seg_idx + 1)
+                       .arg(segments_.size());
+    } else if (seg.translated || seg.user_edited) {
+        hdr_fmt.setForeground(t.accent);
+        hdr_text = QStringLiteral("── 第 %1/%2 段 · 已译%3%4 ──")
+                       .arg(seg_idx + 1)
+                       .arg(segments_.size())
+                       .arg(seg.user_edited ? QStringLiteral(" · 已修改") : QString())
+                       .arg(seg.truncated ? QStringLiteral(" · 长度受限") : QString());
+    } else {
+        hdr_fmt.setForeground(t.text_secondary);
+        hdr_text = QStringLiteral("▸ 第 %1/%2 段 · 待译（点击此处定位并翻译）")
+                       .arg(seg_idx + 1)
+                       .arg(segments_.size());
+    }
+
+    const int hdr_pos = edit_cur.position();
+    edit_cur.insertText(hdr_text, hdr_fmt);
+    doc->findBlock(hdr_pos).setUserData(
+        new SegmentBlockData(static_cast<int>(seg_idx), true));
+    edit_cur.insertBlock();
+
+    const int body_start_pos = edit_cur.position();
+    if (seg.translated || seg.user_edited ||
+        (seg.loading && !seg.translation.isEmpty())) {
+        if (render_markdown_ && looksLikeMarkdownText(seg.translation)) {
+            QTextDocument tmp;
+            tmp.setDefaultFont(result_edit_->font());
+            tmp.setDefaultStyleSheet(result_md_css_);
+            tmp.setMarkdown(seg.translation, QTextDocument::MarkdownDialectGitHub);
+            edit_cur.insertFragment(QTextDocumentFragment(&tmp));
+        } else {
+            edit_cur.insertText(seg.translation, normal_fmt);
+        }
+    } else if (seg.loading) {
+        edit_cur.insertText(QStringLiteral("正在翻译此段…"), muted_fmt);
+    } else if (seg.failed) {
+        edit_cur.insertText(QStringLiteral("翻译失败: %1").arg(seg.error), err_fmt);
+    } else {
+        edit_cur.insertText(makeSourcePreviewSnippet(seg.source), muted_fmt);
+    }
+
+    const QTextBlock end_blk = edit_cur.block();
+    for (QTextBlock b = doc->findBlock(body_start_pos); b.isValid(); b = b.next()) {
+        b.setUserData(new SegmentBlockData(static_cast<int>(seg_idx), false));
+        if (b == end_blk) {
+            break;
+        }
+    }
+
+    edit_cur.endEditBlock();
+    updating_result_doc_ = false;
+
+    applyResultScrollPosition(stick_to_bottom, prev_scroll);
+}
+
+void FloatingWindow::updateResultStatusAndButtons() {
     if (segments_.empty()) {
         current_translation_.clear();
-        result_edit_->clear();
         segment_badge_->hide();
+        if (segment_jump_combo_) {
+            segment_jump_combo_->hide();
+        }
         next_seg_btn_->hide();
+        if (translate_all_btn_) {
+            translate_all_btn_->hide();
+        }
         reverse_btn_->setEnabled(false);
         copy_btn_->setEnabled(false);
         copy_close_btn_->setEnabled(false);
         return;
     }
 
-    auto *sb = result_edit_->verticalScrollBar();
-    const int prev_scroll = sb ? sb->value() : 0;
-
     if (segments_.size() == 1) {
         segment_badge_->hide();
+        if (segment_jump_combo_) {
+            segment_jump_combo_->hide();
+        }
         next_seg_btn_->hide();
+        if (translate_all_btn_) {
+            translate_all_btn_->hide();
+        }
         const auto &seg = segments_.front();
         if (seg.loading && seg.translation.isEmpty()) {
-            // Keep placeholder visible while first chunk awaits initial token.
             reverse_btn_->setEnabled(false);
             copy_btn_->setEnabled(false);
             copy_close_btn_->setEnabled(false);
@@ -1833,8 +2529,6 @@ void FloatingWindow::renderSegmentedResult() {
             last_translation_failed_ = true;
             setRetryHighlight(true);
             current_translation_.clear();
-            result_edit_->setPlainText(
-                QString("翻译失败: %1").arg(seg.error));
             reverse_btn_->setEnabled(false);
             copy_btn_->setEnabled(false);
             copy_close_btn_->setEnabled(false);
@@ -1844,91 +2538,70 @@ void FloatingWindow::renderSegmentedResult() {
         last_translation_failed_ = false;
         setRetryHighlight(false);
         current_translation_ = seg.translation.toStdString();
-        result_edit_->setPlainText(seg.translation);
         const bool has_out = !seg.translation.trimmed().isEmpty();
         reverse_btn_->setEnabled(has_out && !seg.loading);
         copy_btn_->setEnabled(has_out && !seg.loading);
         copy_close_btn_->setEnabled(has_out && !seg.loading);
         if (!seg.loading) {
-            status_label_->setText(
-                seg.from_offline
-                    ? "已使用内置离线词典 · Ctrl+Enter 复制并收起"
-                    : "翻译完成 · ⇅ 可反向重译核对");
-        }
-        if (sb) {
-            sb->setValue(std::min(prev_scroll, sb->maximum()));
+            if (seg.user_edited) {
+                status_label_->setText("已手动修改译文 · Ctrl+Enter 复制并收起");
+            } else if (seg.truncated) {
+                status_label_->setText("⚠ 译文达到长度上限 · 建议分段或按 Ctrl+R 重试");
+            } else {
+                status_label_->setText(
+                    seg.from_offline
+                        ? "已使用内置离线词典 · Ctrl+Enter 复制并收起"
+                        : "翻译完成 · 支持直接修改或 ⇅ 反向核对");
+            }
         }
         return;
     }
 
-    int highest_active = 0;
     int translated_count = 0;
-    int untranslated_count = 0;
+    int untranslated_unqueued = 0;
     bool any_failed = false;
     bool any_offline = false;
-    for (int i = 0; i < static_cast<int>(segments_.size()); ++i) {
+    bool any_truncated = false;
+    bool any_edited = false;
+    QStringList clean_parts;
+    for (size_t i = 0; i < segments_.size(); ++i) {
         const auto &s = segments_[i];
-        if (s.translated) {
+        if (s.translated || s.user_edited) {
             ++translated_count;
-            highest_active = i;
+            if (!s.translation.trimmed().isEmpty()) {
+                clean_parts.append(s.translation);
+            }
             if (s.from_offline) {
                 any_offline = true;
             }
-        } else if (s.loading || s.failed) {
-            highest_active = i;
-            if (s.failed) {
-                any_failed = true;
+            if (s.truncated) {
+                any_truncated = true;
             }
-        } else {
-            ++untranslated_count;
-        }
-    }
-
-    QStringList clean_parts;
-    QStringList view_parts;
-    for (int i = 0; i <= highest_active; ++i) {
-        const auto &s = segments_[i];
-        if (s.translated) {
-            if (!s.translation.trimmed().isEmpty()) {
-                clean_parts.append(s.translation);
-                view_parts.append(s.translation);
+            if (s.user_edited) {
+                any_edited = true;
             }
-        } else if (s.loading) {
-            view_parts.append(
-                s.translation.trimmed().isEmpty()
-                    ? QString("⏳ 正在翻译第 %1/%2 段…")
-                          .arg(i + 1)
-                          .arg(segments_.size())
-                    : (s.translation + " …"));
         } else if (s.failed) {
-            view_parts.append(QString("❌ 第 %1/%2 段翻译失败: %3")
-                                  .arg(i + 1)
-                                  .arg(segments_.size())
-                                  .arg(s.error));
+            any_failed = true;
+        } else if (!s.loading && static_cast<int>(i) != active_segment_idx_ &&
+                   std::find(segment_queue_.begin(), segment_queue_.end(), i) ==
+                       segment_queue_.end()) {
+            ++untranslated_unqueued;
         }
-    }
-
-    const int next_idx = firstUntranslatedSegmentIndex();
-    if (next_idx >= 0) {
-        view_parts.append(
-            QString("┄┄ 还有 %1 段待译（第 %2/%3 段 · 约 %4 字）· 向下滚动继续翻译 ┄┄")
-                .arg(untranslated_count)
-                .arg(next_idx + 1)
-                .arg(segments_.size())
-                .arg(segments_[next_idx].source.size()));
     }
 
     const QString clean_joined = clean_parts.join("\n\n");
     current_translation_ = clean_joined.toStdString();
-    result_edit_->setPlainText(view_parts.join("\n\n"));
-    if (sb) {
-        sb->setValue(std::min(prev_scroll, sb->maximum()));
-    }
 
     segment_badge_->setText(
         QString("第 %1/%2 段").arg(translated_count).arg(segments_.size()));
     segment_badge_->show();
-    next_seg_btn_->setVisible(next_idx >= 0 && active_segment_idx_ < 0);
+
+    const int next_idx = firstUntranslatedSegmentIndex();
+    next_seg_btn_->setVisible(next_idx >= 0 && untranslated_unqueued > 0 &&
+                              active_segment_idx_ < 0);
+    if (translate_all_btn_) {
+        translate_all_btn_->setVisible(untranslated_unqueued > 0);
+    }
 
     last_translation_failed_ = any_failed;
     setRetryHighlight(any_failed);
@@ -1941,21 +2614,121 @@ void FloatingWindow::renderSegmentedResult() {
     if (active_segment_idx_ < 0) {
         if (any_failed) {
             status_label_->setText(
-                "部分分段请求失败 · 点击「再次翻译」或按 Ctrl+R 重试失败段落");
+                "部分段落请求失败 · 点击失败段落或按 Ctrl+R 重试");
+        } else if (any_truncated) {
+            status_label_->setText(
+                "⚠ 部分段落触及输出长度上限 · 可在设置调小分批字数或局部改写");
         } else if (next_idx >= 0) {
             status_label_->setText(
-                QString("已译 %1/%2 段 · 向下滚动或点「译下段」继续")
+                QString("已译 %1/%2 段 · 可自由滚动阅读、修改，或点击任意待译段落")
                     .arg(translated_count)
+                    .arg(segments_.size()));
+        } else if (any_edited) {
+            status_label_->setText(
+                QString("全部 %1 段完成（含手动修改）· Ctrl+Enter 复制并收起")
                     .arg(segments_.size()));
         } else {
             status_label_->setText(
                 any_offline
                     ? QString("全部 %1 段完成（含离线词典）· Ctrl+Enter 复制")
                           .arg(segments_.size())
-                    : QString("全部 %1 段翻译完成 · Ctrl+Enter 复制并收起")
+                    : QString("全部 %1 段翻译完成 · 支持自由定位修改 · Ctrl+Enter 复制")
                           .arg(segments_.size()));
         }
     }
+}
+
+void FloatingWindow::onResultTextEdited() {
+    if (updating_result_doc_ || !result_edit_ || !result_edit_->document() ||
+        segments_.empty()) {
+        return;
+    }
+
+    QTextDocument *doc = result_edit_->document();
+    if (segments_.size() == 1) {
+        auto &seg = segments_.front();
+        if (seg.loading || seg.failed) {
+            return;
+        }
+        const QString text =
+            render_markdown_
+                ? doc->toMarkdown(QTextDocument::MarkdownDialectGitHub).trimmed()
+                : doc->toPlainText();
+        seg.translation = text;
+        seg.translated = !text.trimmed().isEmpty();
+        seg.user_edited = true;
+        updateResultStatusAndButtons();
+        return;
+    }
+
+    // Ensure any newly split block inherits its predecessor's segment tag.
+    const QTextCursor cur = result_edit_->textCursor();
+    QTextBlock cur_blk = cur.block();
+    int seg_idx = blockSegmentIndex(cur_blk);
+    if (seg_idx < 0) {
+        for (QTextBlock prev = cur_blk.previous(); prev.isValid();
+             prev = prev.previous()) {
+            const int prev_idx = blockSegmentIndex(prev);
+            if (prev_idx >= 0) {
+                seg_idx = prev_idx;
+                cur_blk.setUserData(new SegmentBlockData(seg_idx, false));
+                break;
+            }
+        }
+    }
+    if (seg_idx < 0 || seg_idx >= static_cast<int>(segments_.size())) {
+        return;
+    }
+
+    auto &seg = segments_[static_cast<size_t>(seg_idx)];
+    if (seg.loading || (!seg.translated && !seg.user_edited)) {
+        return;
+    }
+
+    QTextBlock first_body;
+    QTextBlock last_body;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        if (blockSegmentIndex(b) == seg_idx && !isSegmentHeaderBlock(b)) {
+            if (!first_body.isValid()) {
+                first_body = b;
+            }
+            last_body = b;
+        } else if (last_body.isValid()) {
+            break;
+        }
+    }
+    if (!first_body.isValid() || !last_body.isValid()) {
+        return;
+    }
+
+    QTextCursor slice_cur(doc);
+    slice_cur.setPosition(first_body.position());
+    slice_cur.setPosition(
+        std::max(first_body.position(),
+                 last_body.position() + last_body.length() - 1),
+        QTextCursor::KeepAnchor);
+
+    QString updated;
+    if (render_markdown_) {
+        QTextDocument tmp;
+        QTextCursor tc(&tmp);
+        tc.insertFragment(QTextDocumentFragment(slice_cur));
+        updated = tmp.toMarkdown(QTextDocument::MarkdownDialectGitHub).trimmed();
+    } else {
+        updated = slice_cur.selectedText().replace(QChar(0x2029), QLatin1Char('\n'));
+    }
+
+    seg.translation = updated;
+    seg.translated = !updated.trimmed().isEmpty();
+    seg.user_edited = true;
+    updateResultStatusAndButtons();
+    refreshSegmentJumpCombo();
+}
+
+void FloatingWindow::renderSegmentedResult() {
+    rebuildResultDocument();
+    updateResultStatusAndButtons();
+    refreshSegmentJumpCombo();
 }
 
 void FloatingWindow::swapDirection() {
@@ -2098,6 +2871,12 @@ void FloatingWindow::applyResultOnlyState(bool result_only,
     if (clear_btn_) {
         clear_btn_->setVisible(!result_only_);
     }
+    if (translate_sel_btn_) {
+        const bool has_sel =
+            source_edit_ &&
+            !source_edit_->textCursor().selectedText().trimmed().isEmpty();
+        translate_sel_btn_->setVisible(!result_only_ && has_sel);
+    }
 
     if (stack_->currentWidget() == card_page_) {
         applyCurrentPageBounds(adjust_size && changing_mode);
@@ -2110,6 +2889,27 @@ void FloatingWindow::applyResultOnlyState(bool result_only,
         status_label_->setText(
             result_only_ ? "已开启仅译文模式（配合剪贴板联动更紧凑 · Alt+M 还原）"
                          : "已切回原文 + 译文对照模式");
+    }
+}
+
+void FloatingWindow::applyRenderMarkdownState(bool enabled, bool persist) {
+    const bool changed = (render_markdown_ != enabled);
+    render_markdown_ = enabled;
+    if (render_markdown_btn_) {
+        render_markdown_btn_->blockSignals(true);
+        render_markdown_btn_->setChecked(render_markdown_);
+        render_markdown_btn_->blockSignals(false);
+    }
+    if (changed && !segments_.empty()) {
+        rebuildResultDocument();
+    }
+    if (persist) {
+        config_mgr_.mutableConfig().floating_render_markdown = render_markdown_;
+        config_mgr_.save();
+        status_label_->setText(
+            render_markdown_
+                ? "已开启 Markdown 渲染视图（可直接修改内容 · 复制保留 Markdown）"
+                : "已切换为纯文本 / Markdown 源码编辑视图");
     }
 }
 
@@ -2608,7 +3408,8 @@ bool FloatingWindow::eventFilter(QObject *watched, QEvent *event) {
             (result_edit_ && watched == result_edit_)) {
             auto *ke = static_cast<QKeyEvent *>(event);
             const Qt::KeyboardModifiers mods = ke->modifiers();
-            if (watched == source_edit_ && (mods & Qt::ControlModifier) &&
+            if ((watched == source_edit_ || watched == result_edit_) &&
+                (mods & Qt::ControlModifier) &&
                 (ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter)) {
                 copyTranslation(true);
                 return true;
@@ -2628,12 +3429,21 @@ bool FloatingWindow::eventFilter(QObject *watched, QEvent *event) {
                     return true;
                 }
             }
-            if (result_edit_ && watched == result_edit_ &&
-                (ke->key() == Qt::Key_PageDown || ke->key() == Qt::Key_Down)) {
-                auto *sb = result_edit_->verticalScrollBar();
-                if (sb &&
-                    (sb->maximum() == 0 || sb->value() >= sb->maximum() - 12)) {
-                    maybeLoadNextSegmentOnScroll();
+        }
+    } else if (ev_type == QEvent::MouseButtonRelease) {
+        if (result_edit_ && watched == result_edit_->viewport() &&
+            segments_.size() > 1) {
+            auto *me = static_cast<QMouseEvent *>(event);
+            if (me->button() == Qt::LeftButton &&
+                !result_edit_->textCursor().hasSelection()) {
+                const QTextCursor clicked =
+                    result_edit_->cursorForPosition(me->pos());
+                const int idx = blockSegmentIndex(clicked.block());
+                if (idx >= 0 && idx < static_cast<int>(segments_.size())) {
+                    const auto &seg = segments_[static_cast<size_t>(idx)];
+                    if (!seg.translated && !seg.loading && !seg.user_edited) {
+                        translateSegmentAt(static_cast<size_t>(idx), seg.failed);
+                    }
                 }
             }
         }
@@ -2650,18 +3460,6 @@ bool FloatingWindow::eventFilter(QObject *watched, QEvent *event) {
                     adjustFontScale(font_scale_ + (delta > 0 ? 10 : -10), true);
                 }
                 return true;
-            }
-            if (on_res_vp &&
-                (we->angleDelta().y() < 0 || we->pixelDelta().y() < 0)) {
-                auto *sb = result_edit_->verticalScrollBar();
-                if (sb &&
-                    (sb->maximum() == 0 || sb->value() >= sb->maximum() - 36)) {
-                    if (!wheel_load_cooldown_.isValid() ||
-                        wheel_load_cooldown_.elapsed() >= 180) {
-                        wheel_load_cooldown_.restart();
-                        maybeLoadNextSegmentOnScroll();
-                    }
-                }
             }
         }
     }
