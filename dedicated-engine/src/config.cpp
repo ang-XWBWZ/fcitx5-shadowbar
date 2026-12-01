@@ -171,7 +171,10 @@ std::string findDefaultModel() {
         homeDir() + "/.local/share/shadowbar/models",
         "/usr/share/shadowbar/models",
         "/usr/local/share/shadowbar/models",
-        "./models"
+        homeDir() + "/models",
+        homeDir(),
+        "./models",
+        "."
     };
     const std::vector<std::string> prefer = {
         "Hy-MT2-1.8B-2Bit.gguf", "Hy-MT2-1.8B-2bit.gguf",
