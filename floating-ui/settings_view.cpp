@@ -1747,11 +1747,11 @@ QWidget *SettingsView::buildTyModelTab() {
     s_form->setSpacing(6);
     s_form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
     ty_engine_mode_combo_ = new QComboBox(svc_group);
-    ty_engine_mode_combo_->addItem("通用引擎 (llama-server · Vulkan / CPU 默认)", "general");
-    ty_engine_mode_combo_->addItem("专用算子引擎 (shadowbar-hy-engine · 2bit CPU 实验)", "dedicated");
+    ty_engine_mode_combo_->addItem("专用算子引擎 (shadowbar-hy-engine · 2bit 直跑推荐)", "dedicated");
+    ty_engine_mode_combo_->addItem("通用引擎 (llama-server · Vulkan / 自定义 GGUF)", "general");
     ty_engine_mode_combo_->setToolTip(
-        "默认使用支持 Vulkan GPU 与通用 GGUF 的 llama-server；"
-        "若选择专用算子引擎，需已编译/安装 shadowbar-hy-engine（2bit 模型 CPU AVX-512 专用优化）");
+        "推荐 2bit 模式使用 shadowbar-hy-engine（原生 Q2_0C + AVX-512 / XDNA2 NPU 自动异构）；"
+        "自定义模型或需要 Vulkan GPU 时可切换通用 llama-server");
     connect(ty_engine_mode_combo_, &QComboBox::currentIndexChanged, this,
             &SettingsView::refreshTyFileStatus);
     s_form->addRow("推理引擎:", ty_engine_mode_combo_);
@@ -1759,12 +1759,12 @@ QWidget *SettingsView::buildTyModelTab() {
     auto *server_row = make_browse_row(
         ty_server_path_edit_,
         defaultTyServerInstallPath(),
-        "选择支持 Q2_0C 的 llama-server",
+        "选择通用 llama-server 路径",
         "All Files (*)");
     ty_download_engine_btn_ = new QPushButton("⬇ 下载引擎", svc_group);
     ty_download_engine_btn_->setObjectName("SecondaryButton");
     ty_download_engine_btn_->setToolTip(
-        "自动下载预编译且支持 Q2_0C + Vulkan 的 llama-server，或使用 scripts/build_llama_server.sh 本地编译");
+        "自动从 GitHub Releases 下载并安装可直接运行 Hy-MT2-1.8B 2bit 的 shadowbar-hy-engine（含 NPU 固件）");
     connect(ty_download_engine_btn_, &QPushButton::clicked, this,
             &SettingsView::onTyDownloadEngineClicked);
     server_row->addWidget(ty_download_engine_btn_);
@@ -1772,8 +1772,8 @@ QWidget *SettingsView::buildTyModelTab() {
 
     auto *engine_info_label = new QLabel(
         tyEngineRequirementSummary() +
-            QStringLiteral("\n默认安装至 ~/.local/share/shadowbar/bin/llama-server"
-                           "；点击右侧「⬇ 下载引擎」或运行仓库 scripts/build_llama_server.sh 即可安装"
+            QStringLiteral("\n默认安装至 ~/.local/share/shadowbar/bin/shadowbar-hy-engine"
+                           "；点击右侧「⬇ 下载引擎」或运行 scripts/install_user.sh --with-prebuilt-engine 即可安装"
                            "（支持 SHADOWBAR_ENGINE_URL 自定义镜像）。"),
         svc_group);
     engine_info_label->setObjectName("SubtleStatus");
@@ -2073,10 +2073,7 @@ void SettingsView::refreshTyFileStatus() {
 
     const QString bin = resolvedTyServerBinary(cfg);
     const QFileInfo bfi(bin);
-    QString bin_status =
-        (bfi.exists() && bfi.isExecutable())
-            ? QString("✓ llama-server: %1").arg(bin)
-            : QString("⚠ 未检测到 llama-server (%1，可点下方「⬇ 下载引擎」或 scripts/build_llama_server.sh)").arg(bin);
+    QString bin_status;
 
     const QString ded_bin = resolvedDedicatedEngineBinary(cfg);
     const QFileInfo dfi(ded_bin);
@@ -2085,10 +2082,17 @@ void SettingsView::refreshTyFileStatus() {
         ty_backend_combo_->setEnabled(!use_ded);
     }
     if (use_ded || (dfi.exists() && dfi.isExecutable())) {
-        bin_status += QLatin1Char('\n') +
-                      ((dfi.exists() && dfi.isExecutable())
-                           ? QString("✓ 专用引擎: %1").arg(ded_bin)
-                           : QString("⚠ 未检测到专用引擎 (%1，请运行 scripts/install_user.sh --with-dedicated-engine)").arg(ded_bin));
+        bin_status =
+            (dfi.exists() && dfi.isExecutable())
+                ? QString("✓ 2bit 专用引擎: %1").arg(ded_bin)
+                : QString("⚠ 未检测到 2bit 专用引擎 (%1，可点「⬇ 下载引擎」或 scripts/install_user.sh --with-prebuilt-engine)").arg(ded_bin);
+    }
+    if (!use_ded || (bfi.exists() && bfi.isExecutable())) {
+        const QString gen_line =
+            (bfi.exists() && bfi.isExecutable())
+                ? QString("✓ 通用 llama-server: %1").arg(bin)
+                : QString("⚠ 未检测到 llama-server (%1，自定义 GGUF 时需要)").arg(bin);
+        bin_status = bin_status.isEmpty() ? gen_line : (bin_status + QLatin1Char('\n') + gen_line);
     }
 
     QString model_line = fmt_model("Hy-MT2-1.8B 2bit", QStringLiteral("2bit"));
@@ -2151,10 +2155,11 @@ void SettingsView::onTyDownloadEngineClicked() {
     if (!ty_mgr_) {
         return;
     }
-    const QString custom_dest =
-        ty_server_path_edit_ ? ty_server_path_edit_->text().trimmed() : QString();
+    const ShadowConfig cfg = currentTyEffectiveConfig();
+    const QString custom_ded =
+        QString::fromStdString(cfg.hymt_dedicated_engine_path).trimmed();
     const QString dest =
-        custom_dest.isEmpty() ? defaultTyServerInstallPath() : custom_dest;
+        custom_ded.isEmpty() ? defaultDedicatedEngineInstallPath() : custom_ded;
     const QString mirror =
         ty_mirror_combo_ ? ty_mirror_combo_->currentData().toString()
                          : QStringLiteral("huggingface");

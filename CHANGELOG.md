@@ -2,6 +2,17 @@
 
 All notable changes to **fcitx5-shadowbar** are documented in this file.
 
+## [0.1.6] - 2026-12-01
+
+### Out-of-the-Box 2-bit Engine Release, Skylake AVX-512BW & Auto XDNA2 NPU Offload
+
+- **Official 2-bit Dedicated Release Pipeline & Downloader (`ci-deb.yml`, `floating-ui`, `scripts`)**
+  - Replaced the broken upstream `llama-server` (`1e411d8` without `Q2_0C` support / failing `llama-ui-assets`) CI job with `build-dedicated-engine` on `debian:bookworm` (`glibc 2.36`), publishing `shadowbar-hy-engine-linux-amd64.tar.gz` (including bundled XDNA2 NPU firmware) directly in GitHub Releases.
+  - Switched default 2-bit runtime (`hymt_engine_mode = "dedicated"`), `tyEngineDownloadUrl`, Settings `⬇ 下载引擎`, and `scripts/install_user.sh --with-prebuilt-engine` to install and run `shadowbar-hy-engine` out of the box, while keeping `llama-server` for `custom` GGUF / Vulkan users.
+- **Portable x86_64 SIMD & Runtime Ergonomics (`dedicated-engine/`)**
+  - Added AVX-512BW (`_mm512_maddubs_epi16` + `_mm512_madd_epi16`) `Q2_0C` and `Q6_K` fast paths plus `--isa auto|vnni|bw|scalar` selector, enabling full SIMD acceleration on Intel Xeon Skylake/Cascade Lake servers without `avx512vnni`.
+  - Added automatic XDNA2 NPU firmware discovery (`Backend::Auto` default, `--auto|--npu|--cpu`), prebuilt `2048x2048 B=64` AIE2p `kernel.pdi`/`insts.bin`, idle reload NPU persistence, `/health` backend reporting, translation result cache (`hy-engine.conf`), and zero-arg `--serve` model discovery.
+
 ## [0.1.5] - 2026-11-30
 
 ### Dedicated `Hy-MT2-1.8B` Engine, XDNA2 NPU Offload, Continuous Batching & UI Enhancements

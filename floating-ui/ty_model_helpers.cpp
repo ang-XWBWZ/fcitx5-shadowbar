@@ -42,10 +42,10 @@ QString normalizeTyVariant(const QString &variant) {
 
 QString normalizeTyEngineMode(const QString &mode) {
     const QString m = mode.trimmed().toLower();
-    if (m == QLatin1String("dedicated")) {
-        return QStringLiteral("dedicated");
+    if (m == QLatin1String("general")) {
+        return QStringLiteral("general");
     }
-    return QStringLiteral("general");
+    return QStringLiteral("dedicated");
 }
 
 QString normalizeTyBackend(const QString &backend) {
@@ -118,12 +118,12 @@ QString tyEngineDownloadUrl(const QString &) {
     }
     return QStringLiteral(
         "https://github.com/ang-XWBWZ/fcitx5-shadowbar/releases/latest/"
-        "download/shadowbar-llama-server-linux-amd64.tar.gz");
+        "download/shadowbar-hy-engine-linux-amd64.tar.gz");
 }
 
 QString tyEngineRequirementSummary() {
     return QStringLiteral(
-        "专版引擎: sjl623/llama.cpp @ 1e411d8 (PR #22836，支持 Q2_0C + hunyuan-dense + Vulkan GPU)");
+        "官方 2bit 引擎: shadowbar-hy-engine (原生支持 Q2_0C + Q6_K · AVX-512VNNI / Skylake AVX-512BW / XDNA2 NPU 自动异构)");
 }
 
 QString defaultShadowbarShareDir() {

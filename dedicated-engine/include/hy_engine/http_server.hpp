@@ -53,14 +53,11 @@ public:
     bool enableNpuPrefill(const std::string &pdi_path,
                           const std::string &insts_path,
                           size_t batch_tokens = 64,
-                          size_t npu_mlp_slices = 3,
+                          size_t npu_mlp_slices = 4,
                           const std::string &dev_path = "/dev/accel/accel0",
                           std::string *error = nullptr,
-                          size_t npu_down_chunks = 1,
-                          bool enable_attn_proj = false) {
-        return model_.enableNpuPrefill(pdi_path, insts_path, batch_tokens, npu_mlp_slices,
-                                       dev_path, error, npu_down_chunks, enable_attn_proj);
-    }
+                          size_t npu_down_chunks = 2,
+                          bool enable_attn_proj = true);
     const HunyuanDenseModel &model() const { return model_; }
 
     struct GenerateStats {
@@ -114,6 +111,17 @@ private:
     long idle_sec_ = 0;
     std::string model_path_;
     size_t load_threads_ = 10;
+
+    // Remembered NPU config so idle unload -> reload restores XDNA2 offload automatically.
+    bool npu_configured_ = false;
+    std::string npu_pdi_path_;
+    std::string npu_insts_path_;
+    size_t npu_batch_tokens_ = 64;
+    size_t npu_mlp_slices_ = 4;
+    std::string npu_dev_path_ = "/dev/accel/accel0";
+    size_t npu_down_chunks_ = 2;
+    bool npu_enable_attn_proj_ = true;
+
     std::atomic<bool> model_loaded_{false};
     std::atomic<bool> stop_idle_{false};
     std::thread idle_thread_;

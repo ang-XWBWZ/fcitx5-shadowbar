@@ -11,8 +11,11 @@ ctx = 2048
 slots = 16
 
 # ---- 后端 / 指令集 ----
-backend = cpu             # cpu | vulkan(本引擎不支持, 会提示用 llama-server)
+backend = auto            # auto (NPU+CPU 异构优先, 无 NPU 回退 CPU) | npu | cpu | vulkan
 isa = auto                # auto | vnni | bw | scalar   (显式指定 CPU 内核路径)
+npu_mlp_slices = 4        # NPU 分担 Gate/Up 切片数 (总共 6 切片)
+npu_down_chunks = 2       # NPU 分担 Down K-chunk 数 (总共 3 chunk)
+npu_attn = true           # NPU 同时分担 Q/O 投影
 
 # ---- 休眠/驻留 ----
 idle_resident_sec = 0     # 0=常驻不卸载; >0=空闲 N 秒后卸载模型, 下次请求自动重载

@@ -23,7 +23,7 @@ struct TyModelSpec {
 /// Normalizes variant string to `"2bit"` (default, including legacy `"1.25bit"`) or `"custom"`.
 QString normalizeTyVariant(const QString &variant);
 
-/// Normalizes runtime engine selection to `"general"` (default `llama-server`) or `"dedicated"` (`shadowbar-hy-engine`).
+/// Normalizes runtime engine selection to `"dedicated"` (default `shadowbar-hy-engine` for 2bit) or `"general"` (`llama-server`).
 QString normalizeTyEngineMode(const QString &mode);
 
 /// Normalizes inference backend preference to `"auto"`, `"vulkan"`, or `"cpu"`.
@@ -41,10 +41,10 @@ TyModelSpec tyModelSpec(const QString &variant);
 /// Builds model download URL on either `"huggingface"` or `"hf-mirror"`.
 QString tyDownloadUrl(const QString &variant, const QString &mirror);
 
-/// Returns the prebuilt `shadowbar-llama-server` release archive URL (`x86_64`).
+/// Returns the prebuilt dedicated 2-bit engine release archive URL (`x86_64`).
 QString tyEngineDownloadUrl(const QString &mirror);
 
-/// Returns human-readable summary of the pinned `llama-server` engine requirements.
+/// Returns human-readable summary of the official 2-bit `shadowbar-hy-engine` requirements.
 QString tyEngineRequirementSummary();
 
 /// Resolves `~/.local/share/shadowbar` (honoring `$XDG_DATA_HOME`).

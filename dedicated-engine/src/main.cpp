@@ -37,9 +37,10 @@ void printProfileLine(const char *tag, const shadowbar::hy_engine::ForwardProfil
 struct NpuPrefillOpts {
     std::string pdi_path;
     std::string insts_path;
-    size_t mlp_slices = 3;
-    size_t down_chunks = 1;
-    bool enable_attn_proj = false;
+    size_t mlp_slices = 4;
+    size_t down_chunks = 2;
+    bool enable_attn_proj = true;
+    bool explicit_flag = false;
     bool enabled() const { return !pdi_path.empty() && !insts_path.empty(); }
 };
 
@@ -48,6 +49,7 @@ bool parsePrefillFlag(int argc, char **argv, int &i, NpuPrefillOpts &opts) {
     if (a == "--npu-prefill" && i + 2 < argc) {
         opts.pdi_path = argv[++i];
         opts.insts_path = argv[++i];
+        opts.explicit_flag = true;
         if (i + 1 < argc && argv[i + 1][0] != '-') {
             opts.mlp_slices = static_cast<size_t>(std::atoi(argv[++i]));
         }
@@ -64,12 +66,69 @@ bool parsePrefillFlag(int argc, char **argv, int &i, NpuPrefillOpts &opts) {
     return false;
 }
 
+NpuPrefillOpts mergeNpuOpts(const shadowbar::hy_engine::HyEngineConfig &cfg,
+                            const NpuPrefillOpts &cli_opts) {
+    NpuPrefillOpts out;
+    out.pdi_path = !cli_opts.pdi_path.empty() ? cli_opts.pdi_path : cfg.npu_pdi;
+    out.insts_path = !cli_opts.insts_path.empty() ? cli_opts.insts_path : cfg.npu_insts;
+    out.mlp_slices = cli_opts.explicit_flag ? cli_opts.mlp_slices : cfg.npu_mlp_slices;
+    out.down_chunks = cli_opts.explicit_flag ? cli_opts.down_chunks : cfg.npu_down_chunks;
+    out.enable_attn_proj = cfg.npu_attn || cli_opts.enable_attn_proj;
+    out.explicit_flag = cli_opts.explicit_flag;
+    return out;
+}
+
+template <typename Target>
+bool maybeEnableNpuForTarget(Target &target,
+                             const shadowbar::hy_engine::HyEngineConfig &cfg,
+                             const NpuPrefillOpts &cli_opts,
+                             const char *argv0,
+                             std::string &note_out,
+                             std::string *err_out) {
+    using namespace shadowbar::hy_engine;
+    const NpuPrefillOpts opts = mergeNpuOpts(cfg, cli_opts);
+    const bool strict = opts.explicit_flag || (cfg.backend == Backend::Npu);
+
+    if (!opts.explicit_flag && cfg.backend == Backend::Cpu) {
+        note_out = "cpu";
+        return true;
+    }
+
+    std::string pdi = opts.pdi_path;
+    std::string insts = opts.insts_path;
+    if (pdi.empty() || insts.empty()) {
+        if (!findDefaultNpuArtifacts(pdi, insts, argv0)) {
+            if (strict) {
+                if (err_out) *err_out = "未找到 XDNA2 NPU 固件 (kernel.pdi / insts.bin)，请用 --npu-prefill 或安装 npu 固件";
+                return false;
+            }
+            note_out = "cpu (no-pdi)";
+            return true;
+        }
+    }
+
+    std::string nerr;
+    if (!target.enableNpuPrefill(pdi, insts, 64, opts.mlp_slices, cfg.npu_device, &nerr,
+                                 opts.down_chunks, opts.enable_attn_proj)) {
+        if (strict) {
+            if (err_out) *err_out = nerr.empty() ? "failed to enable XDNA2 NPU" : nerr;
+            return false;
+        }
+        note_out = "cpu (npu-unavailable)";
+        return true;
+    }
+    note_out = "npu+cpu";
+    return true;
+}
+
 int runEvalTokens(const std::string &model_path,
                   const std::string &tokens_csv,
                   size_t gen_steps,
                   size_t threads,
                   bool profile,
-                  const NpuPrefillOpts &npu_opts = {}) {
+                  const shadowbar::hy_engine::HyEngineConfig &cfg,
+                  const NpuPrefillOpts &npu_opts,
+                  const char *argv0) {
     using namespace shadowbar::hy_engine;
     using Clock = std::chrono::steady_clock;
 
@@ -93,13 +152,10 @@ int runEvalTokens(const std::string &model_path,
         std::cerr << "Error loading model: " << err << "\n";
         return 1;
     }
-    if (npu_opts.enabled()) {
-        if (!model.enableNpuPrefill(npu_opts.pdi_path, npu_opts.insts_path, 64,
-                                    npu_opts.mlp_slices, "/dev/accel/accel0", &err,
-                                    npu_opts.down_chunks, npu_opts.enable_attn_proj)) {
-            std::cerr << "Error enabling NPU prefill: " << err << "\n";
-            return 1;
-        }
+    std::string npu_note;
+    if (!maybeEnableNpuForTarget(model, cfg, npu_opts, argv0, npu_note, &err)) {
+        std::cerr << "Error enabling NPU prefill: " << err << "\n";
+        return 1;
     }
     const double load_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
@@ -169,7 +225,9 @@ int runStandaloneTranslate(const std::string &model_path,
                            int max_tokens,
                            size_t threads,
                            bool profile,
-                           const NpuPrefillOpts &npu_opts = {}) {
+                           const shadowbar::hy_engine::HyEngineConfig &cfg,
+                           const NpuPrefillOpts &npu_opts,
+                           const char *argv0) {
     using namespace shadowbar::hy_engine;
     using Clock = std::chrono::steady_clock;
 
@@ -180,13 +238,10 @@ int runStandaloneTranslate(const std::string &model_path,
         std::cerr << "Error loading runtime: " << err << "\n";
         return 1;
     }
-    if (npu_opts.enabled()) {
-        if (!rt.enableNpuPrefill(npu_opts.pdi_path, npu_opts.insts_path, 64,
-                                 npu_opts.mlp_slices, "/dev/accel/accel0", &err,
-                                 npu_opts.down_chunks, npu_opts.enable_attn_proj)) {
-            std::cerr << "Error enabling NPU prefill: " << err << "\n";
-            return 1;
-        }
+    std::string npu_note;
+    if (!maybeEnableNpuForTarget(rt, cfg, npu_opts, argv0, npu_note, &err)) {
+        std::cerr << "Error enabling NPU prefill: " << err << "\n";
+        return 1;
     }
     const double load_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -234,7 +289,9 @@ int runConcurrentBench(const std::string &model_path,
                        size_t concurrency,
                        int max_tokens,
                        size_t threads,
-                       const NpuPrefillOpts &npu_opts) {
+                       const shadowbar::hy_engine::HyEngineConfig &cfg,
+                       const NpuPrefillOpts &npu_opts,
+                       const char *argv0) {
     using namespace shadowbar::hy_engine;
     using Clock = std::chrono::steady_clock;
 
@@ -271,13 +328,10 @@ int runConcurrentBench(const std::string &model_path,
         std::cerr << "Error loading runtime: " << err << "\n";
         return 1;
     }
-    if (npu_opts.enabled()) {
-        if (!rt.enableNpuPrefill(npu_opts.pdi_path, npu_opts.insts_path, 64,
-                                 npu_opts.mlp_slices, "/dev/accel/accel0", &err,
-                                 npu_opts.down_chunks, npu_opts.enable_attn_proj)) {
-            std::cerr << "Error enabling NPU prefill: " << err << "\n";
-            return 1;
-        }
+    std::string npu_note;
+    if (!maybeEnableNpuForTarget(rt, cfg, npu_opts, argv0, npu_note, &err)) {
+        std::cerr << "Error enabling NPU prefill: " << err << "\n";
+        return 1;
     }
     const double load_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t_load0).count();
@@ -373,7 +427,7 @@ int runConcurrentBench(const std::string &model_path,
               << "load_ms=" << load_ms
               << " concurrency=" << concurrency
               << " threads=" << threads
-              << " npu=" << (npu_opts.enabled() ? "ON" : "OFF") << "\n"
+              << " npu=" << (rt.model().isNpuPrefillEnabled() ? "ON" : "OFF") << "\n"
               << "  Serial (1-slot)     : wall=" << serial_ms << " ms, gen_tok=" << serial_gen_toks
               << ", agg_gen=" << serial_gen_tps << " tok/s, agg_total=" << serial_all_tps
               << " tok/s\n"
@@ -987,58 +1041,75 @@ int main(int argc, char **argv) {
     if (argc >= 4 && std::string(argv[1]) == "--eval") {
         bool prof = false;
         size_t gen_steps = 8;
-        size_t threads = 10;
+        size_t threads = cfg.threads;
         NpuPrefillOpts npu_opts;
         int pos_arg = 0;
         for (int i = 4; i < argc; ++i) {
             const std::string a = argv[i];
+            HyEngineConfig dummy = cfg;
             if (a == "--profile") {
                 prof = true;
+            } else if (a == "--config" && i + 1 < argc) {
+                ++i;
+            } else if (applyConfigFlag(argc, argv, i, dummy)) {
+                continue;
             } else if (parsePrefillFlag(argc, argv, i, npu_opts)) {
                 continue;
-            } else if (pos_arg == 0) {
+            } else if (a[0] != '-' && pos_arg == 0) {
                 gen_steps = static_cast<size_t>(std::atoi(a.c_str()));
                 ++pos_arg;
-            } else if (pos_arg == 1) {
+            } else if (a[0] != '-' && pos_arg == 1) {
                 threads = static_cast<size_t>(std::atoi(a.c_str()));
                 ++pos_arg;
             }
         }
-        return runEvalTokens(argv[2], argv[3], gen_steps, threads, prof, npu_opts);
+        return runEvalTokens(argv[2], argv[3], gen_steps, threads, prof, cfg, npu_opts, argv[0]);
     }
 
     if (argc >= 4 && std::string(argv[1]) == "--translate") {
         bool prof = false;
         int max_tokens = 256;
-        size_t threads = 10;
+        size_t threads = cfg.threads;
         NpuPrefillOpts npu_opts;
         int pos_arg = 0;
         for (int i = 4; i < argc; ++i) {
             const std::string a = argv[i];
+            HyEngineConfig dummy = cfg;
             if (a == "--profile") {
                 prof = true;
+            } else if (a == "--config" && i + 1 < argc) {
+                ++i;
+            } else if (applyConfigFlag(argc, argv, i, dummy)) {
+                continue;
             } else if (parsePrefillFlag(argc, argv, i, npu_opts)) {
                 continue;
-            } else if (pos_arg == 0) {
+            } else if (a[0] != '-' && pos_arg == 0) {
                 max_tokens = std::atoi(a.c_str());
                 ++pos_arg;
-            } else if (pos_arg == 1) {
+            } else if (a[0] != '-' && pos_arg == 1) {
                 threads = static_cast<size_t>(std::atoi(a.c_str()));
                 ++pos_arg;
             }
         }
-        return runStandaloneTranslate(argv[2], argv[3], max_tokens, threads, prof, npu_opts);
+        return runStandaloneTranslate(argv[2], argv[3], max_tokens, threads, prof, cfg, npu_opts, argv[0]);
     }
 
     if (argc >= 3 && std::string(argv[1]) == "--bench-concurrent") {
-        size_t concurrency = (argc >= 4) ? static_cast<size_t>(std::atoi(argv[3])) : 8;
-        int max_tokens = (argc >= 5) ? std::atoi(argv[4]) : 48;
-        size_t threads = (argc >= 6) ? static_cast<size_t>(std::atoi(argv[5])) : 10;
+        size_t concurrency = (argc >= 4 && argv[3][0] != '-') ? static_cast<size_t>(std::atoi(argv[3])) : 8;
+        int max_tokens = (argc >= 5 && argv[4][0] != '-') ? std::atoi(argv[4]) : 48;
+        size_t threads = (argc >= 6 && argv[5][0] != '-') ? static_cast<size_t>(std::atoi(argv[5])) : cfg.threads;
         NpuPrefillOpts npu_opts;
-        for (int i = 6; i < argc; ++i) {
-            parsePrefillFlag(argc, argv, i, npu_opts);
+        for (int i = 4; i < argc; ++i) {
+            HyEngineConfig dummy = cfg;
+            if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+                ++i;
+            } else if (applyConfigFlag(argc, argv, i, dummy)) {
+                continue;
+            } else {
+                parsePrefillFlag(argc, argv, i, npu_opts);
+            }
         }
-        return runConcurrentBench(argv[2], concurrency, max_tokens, threads, npu_opts);
+        return runConcurrentBench(argv[2], concurrency, max_tokens, threads, cfg, npu_opts, argv[0]);
     }
 
     if (argc >= 2 && std::string(argv[1]) == "--serve") {
@@ -1073,17 +1144,24 @@ int main(int argc, char **argv) {
             std::cerr << "Error loading model: " << err << std::endl;
             return 1;
         }
-        std::cerr << "[hy-engine] backend=cpu isa=" << isaName(cfg.isa)
+        std::string npu_note;
+        if (!maybeEnableNpuForTarget(rt, cfg, npu_opts, argv[0], npu_note, &err)) {
+            std::cerr << "Error enabling NPU prefill: " << err << std::endl;
+            return 1;
+        }
+        std::cerr << "[hy-engine] backend=" << npu_note << " isa=" << isaName(cfg.isa)
                   << " cache=" << (cfg.cache_enabled ? "on" : "off")
                   << " ttl=" << cfg.cache_ttl_sec << "s persist=" << (cfg.cache_persist ? "on" : "off")
                   << " idle=" << cfg.idle_resident_sec << "s host=" << cfg.host << ":" << cfg.port << std::endl;
-        if (npu_opts.enabled()) {
-            if (!rt.enableNpuPrefill(npu_opts.pdi_path, npu_opts.insts_path, 64,
-                                     npu_opts.mlp_slices, "/dev/accel/accel0", &err,
-                                     npu_opts.down_chunks, npu_opts.enable_attn_proj)) {
-                std::cerr << "Error enabling NPU prefill: " << err << std::endl;
-                return 1;
-            }
+        if (rt.model().isNpuPrefillEnabled() && rt.model().npuEngine()) {
+            XdnaDeviceInfo info;
+            std::string dummy;
+            rt.model().npuEngine()->device().queryInfo(info, &dummy);
+            std::cerr << "[hy-engine] npu=" << formatXdnaDeviceInfo(info)
+                      << " mlp_slices=" << mergeNpuOpts(cfg, npu_opts).mlp_slices
+                      << " down_chunks=" << mergeNpuOpts(cfg, npu_opts).down_chunks
+                      << " attn=" << (mergeNpuOpts(cfg, npu_opts).enable_attn_proj ? "on" : "off")
+                      << std::endl;
         }
         return runHttpServer(rt, cfg.port, cfg.host);
     }

@@ -498,9 +498,9 @@ void TyModelManager::spawnServerProcess(int gpu_layers) {
                 }
                 if (unsupported_format_seen_) {
                     const QString msg = QStringLiteral(
-                        "当前 llama-server 不支持 Hy-MT2 的 Q2_0C / hunyuan-dense 格式"
-                        "（需 PR #22836 / commit 1e411d8），请点击「⬇ 下载引擎」"
-                        "或运行 scripts/build_llama_server.sh 编译专版引擎");
+                        "当前引擎不支持 Hy-MT2 的 Q2_0C / hunyuan-dense 格式"
+                        "，请切换为专用 2bit 引擎并点击「⬇ 下载引擎」"
+                        "或运行 scripts/install_user.sh --with-prebuilt-engine");
                     appendLog(QStringLiteral("[ty] ") + msg);
                     setState(ServerState::Error, msg);
                     return;
@@ -968,10 +968,10 @@ bool TyModelManager::startDownload(const QString &variant,
 bool TyModelManager::startEngineDownload(const QString &mirror,
                                          const QString &dest_bin_path) {
     const QString dest = dest_bin_path.trimmed().isEmpty()
-                             ? defaultTyServerInstallPath()
+                             ? defaultDedicatedEngineInstallPath()
                              : dest_bin_path.trimmed();
     const QString url = tyEngineDownloadUrl(mirror);
-    return startCurlDownload(QStringLiteral("llama-server"), url, dest, true);
+    return startCurlDownload(QStringLiteral("shadowbar-hy-engine"), url, dest, true);
 }
 
 bool TyModelManager::startCurlDownload(const QString &tag,
@@ -1056,7 +1056,7 @@ bool TyModelManager::startCurlDownload(const QString &tag,
                     QFile::remove(download_part_path_);
                     const QString hint =
                         is_tar
-                            ? QStringLiteral("下载引擎失败 (curl %1；若未联网或 GitHub 受阻，可运行 scripts/build_llama_server.sh 本地编译): %2")
+                            ? QStringLiteral("下载引擎失败 (curl %1；若未联网或 GitHub 受阻，可运行 scripts/install_user.sh --with-dedicated-engine 本地编译): %2")
                             : QStringLiteral("下载失败 (curl %1): %2");
                     emit downloadFinished(variant_done, false,
                                           hint.arg(exit_code).arg(err_tail.right(180)));
@@ -1086,19 +1086,31 @@ bool TyModelManager::startCurlDownload(const QString &tag,
                         return;
                     }
 
+                    const QString target_name = QFileInfo(download_dest_path_).fileName();
+                    QStringList bin_names;
+                    if (!target_name.isEmpty()) {
+                        bin_names << target_name;
+                    }
+                    bin_names << QStringLiteral("shadowbar-hy-engine")
+                              << QStringLiteral("llama-server");
+                    bin_names.removeDuplicates();
+
                     QString extracted_bin;
-                    QDirIterator it(unpack_dir,
-                                    {QStringLiteral("llama-server")},
-                                    QDir::Files,
-                                    QDirIterator::Subdirectories);
-                    if (it.hasNext()) {
-                        extracted_bin = it.next();
+                    for (const QString &cand_name : bin_names) {
+                        QDirIterator it(unpack_dir,
+                                        {cand_name},
+                                        QDir::Files,
+                                        QDirIterator::Subdirectories);
+                        if (it.hasNext()) {
+                            extracted_bin = it.next();
+                            break;
+                        }
                     }
                     if (extracted_bin.isEmpty()) {
                         QDir(unpack_dir).removeRecursively();
                         emit downloadFinished(
                             variant_done, false,
-                            QStringLiteral("压缩包内未找到 llama-server 可执行文件"));
+                            QStringLiteral("压缩包内未找到可执行引擎文件"));
                         return;
                     }
                     if (QFile::exists(download_dest_path_)) {
@@ -1107,11 +1119,27 @@ bool TyModelManager::startCurlDownload(const QString &tag,
                     const bool moved =
                         QFile::rename(extracted_bin, download_dest_path_) ||
                         QFile::copy(extracted_bin, download_dest_path_);
+                    const QString npu_src =
+                        QFileInfo(extracted_bin).absolutePath() + QStringLiteral("/npu");
+                    if (moved && QDir(npu_src).exists()) {
+                        const QString npu_dst =
+                            QFileInfo(download_dest_path_).absolutePath() + QStringLiteral("/npu");
+                        QDir(npu_dst).removeRecursively();
+                        QDir().mkpath(npu_dst);
+                        QDirIterator nit(npu_src, QDir::Files, QDirIterator::Subdirectories);
+                        while (nit.hasNext()) {
+                            const QString src_file = nit.next();
+                            const QString rel = QDir(npu_src).relativeFilePath(src_file);
+                            const QString dst_file = npu_dst + QLatin1Char('/') + rel;
+                            QDir().mkpath(QFileInfo(dst_file).absolutePath());
+                            QFile::copy(src_file, dst_file);
+                        }
+                    }
                     QDir(unpack_dir).removeRecursively();
                     if (!moved) {
                         emit downloadFinished(
                             variant_done, false,
-                            QStringLiteral("安装 llama-server 到目标目录失败"));
+                            QStringLiteral("安装引擎到目标目录失败"));
                         return;
                     }
                     QFile::setPermissions(

@@ -121,7 +121,7 @@ struct ShadowConfig {
 
     // Local Hunyuan Hy-MT2-1.8B (2bit / custom GGUF) runtime preferences ([hymt])
     std::string hymt_variant = "2bit"; // "2bit" (Hy-MT2-1.8B) or "custom"
-    std::string hymt_engine_mode = "general"; // "general" (llama-server) or "dedicated" (shadowbar-hy-engine)
+    std::string hymt_engine_mode = "dedicated"; // "dedicated" (shadowbar-hy-engine 2bit) or "general" (llama-server)
     std::string hymt_backend = "auto"; // "auto" (Vulkan preferred, CPU fallback), "vulkan", or "cpu"
     int hymt_port = 18081;
     int hymt_threads = 0; // 0 = auto CPU threads

@@ -1259,9 +1259,9 @@ void testHyMtPromptAndConfig() {
 
     // 2. [hymt] config roundtrip, legacy variant migration & validation
     ShadowConfig cfg;
-    assert(cfg.hymt_engine_mode == "general");
+    assert(cfg.hymt_engine_mode == "dedicated");
     cfg.hymt_variant = "2bit";
-    cfg.hymt_engine_mode = "dedicated";
+    cfg.hymt_engine_mode = "general";
     cfg.hymt_backend = "vulkan";
     cfg.hymt_port = 18999;
     cfg.hymt_threads = 8;
@@ -1278,7 +1278,7 @@ void testHyMtPromptAndConfig() {
     std::string err;
     assert(ConfigManager::parseToml(dumped, parsed, &err));
     assert(parsed.hymt_variant == "2bit");
-    assert(parsed.hymt_engine_mode == "dedicated");
+    assert(parsed.hymt_engine_mode == "general");
     assert(parsed.hymt_backend == "vulkan");
     assert(parsed.hymt_port == 18999);
     assert(parsed.hymt_threads == 8);
@@ -1300,7 +1300,7 @@ void testHyMtPromptAndConfig() {
     ShadowConfig invalid_mode;
     assert(ConfigManager::parseToml("[hymt]\nengine_mode = \"bogus\"\n",
                                     invalid_mode, &err));
-    assert(invalid_mode.hymt_engine_mode == "general");
+    assert(invalid_mode.hymt_engine_mode == "dedicated");
 
     ShadowConfig legacy;
     assert(ConfigManager::parseToml("[hymt]\nvariant = \"1.25bit\"\n", legacy, &err));

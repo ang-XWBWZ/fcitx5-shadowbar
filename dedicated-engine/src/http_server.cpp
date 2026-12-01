@@ -478,12 +478,44 @@ TranslationCacheStats StandaloneTranslatorRuntime::cacheStats() const { return c
 
 void StandaloneTranslatorRuntime::clearCache() { cache_.clear(); }
 
+bool StandaloneTranslatorRuntime::enableNpuPrefill(const std::string &pdi_path,
+                                                   const std::string &insts_path,
+                                                   size_t batch_tokens,
+                                                   size_t npu_mlp_slices,
+                                                   const std::string &dev_path,
+                                                   std::string *error,
+                                                   size_t npu_down_chunks,
+                                                   bool enable_attn_proj) {
+    if (!model_.enableNpuPrefill(pdi_path, insts_path, batch_tokens, npu_mlp_slices,
+                                 dev_path, error, npu_down_chunks, enable_attn_proj)) {
+        return false;
+    }
+    npu_configured_ = true;
+    npu_pdi_path_ = pdi_path;
+    npu_insts_path_ = insts_path;
+    npu_batch_tokens_ = batch_tokens;
+    npu_mlp_slices_ = npu_mlp_slices;
+    npu_dev_path_ = dev_path;
+    npu_down_chunks_ = npu_down_chunks;
+    npu_enable_attn_proj_ = enable_attn_proj;
+    return true;
+}
+
 void StandaloneTranslatorRuntime::ensureModelLoadedLocked(std::string *error) {
     if (model_loaded_.load()) return;
     std::string err;
     if (!model_.loadFromGguf(model_path_, load_threads_, &err)) {
         if (error) *error = err;
         return;
+    }
+    if (npu_configured_) {
+        std::string nerr;
+        if (!model_.enableNpuPrefill(npu_pdi_path_, npu_insts_path_, npu_batch_tokens_,
+                                     npu_mlp_slices_, npu_dev_path_, &nerr,
+                                     npu_down_chunks_, npu_enable_attn_proj_)) {
+            std::cerr << "[hy-engine] warn: NPU reload fallback to CPU (" << nerr << ")"
+                      << std::endl;
+        }
     }
     for (size_t i = 0; i < slots_.size(); ++i) {
         slots_[i].kv = HunyuanKVCache{};
@@ -786,7 +818,13 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
         }
 
         if (method == "GET" && path == "/health") {
-            sendHttpJson(cli, 200, R"({"status":"ok"})");
+            const bool npu_on = runtime.model().isNpuPrefillEnabled();
+            nlohmann::json hj = {
+                {"status", "ok"},
+                {"backend", npu_on ? "npu+cpu" : "cpu"},
+                {"npu_enabled", npu_on},
+            };
+            sendHttpJson(cli, 200, hj.dump());
             return;
         }
 

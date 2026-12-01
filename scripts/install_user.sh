@@ -6,8 +6,17 @@ BUILD_DIR="${ROOT_DIR}/build"
 
 INSTALL_LLAMA_MODE="none"
 WITH_DEDICATED_ENGINE=0
+WITH_PREBUILT_ENGINE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --with-prebuilt-engine)
+            WITH_PREBUILT_ENGINE=1
+            shift
+            ;;
+        --with-dedicated-engine)
+            WITH_DEDICATED_ENGINE=1
+            shift
+            ;;
         --with-llama-server)
             INSTALL_LLAMA_MODE="prebuilt"
             shift
@@ -16,22 +25,17 @@ while [[ $# -gt 0 ]]; do
             INSTALL_LLAMA_MODE="source"
             shift
             ;;
-        --with-dedicated-engine)
-            WITH_DEDICATED_ENGINE=1
-            shift
-            ;;
         -h|--help)
             cat <<EOF
-Usage: $0 [--with-llama-server | --build-llama-server] [--with-dedicated-engine]
+Usage: $0 [--with-prebuilt-engine | --with-dedicated-engine] [--with-llama-server | --build-llama-server]
 
 Options:
-  --with-llama-server     Also install the patched llama-server (Q2_0C + Vulkan) into
-                          ~/.local/share/shadowbar/bin/llama-server (downloads prebuilt
-                          release archive first, or builds from source on fallback).
-  --build-llama-server    Force compiling the patched llama-server from source.
-  --with-dedicated-engine Also build and install the experimental dedicated Hy-MT2
-                          operator engine (shadowbar-hy-engine) into
-                          ~/.local/share/shadowbar/bin/shadowbar-hy-engine.
+  --with-prebuilt-engine  Download & install the official 2bit engine (shadowbar-hy-engine +
+                          XDNA2 NPU firmware) from GitHub Releases into ~/.local/share/shadowbar/bin.
+  --with-dedicated-engine Build and install shadowbar-hy-engine (2bit Q2_0C + XDNA2 NPU) from source.
+  --with-llama-server     Also install optional general-purpose llama-server into
+                          ~/.local/share/shadowbar/bin/llama-server.
+  --build-llama-server    Compile general-purpose llama-server from source.
 EOF
             exit 0
             ;;
@@ -103,18 +107,49 @@ echo "环境文件: ${ENV_FILE}"
 
 ENGINE_DEST="${XDG_DATA_HOME:-${HOME}/.local/share}/shadowbar/bin/llama-server"
 DEDICATED_DEST="${XDG_DATA_HOME:-${HOME}/.local/share}/shadowbar/bin/shadowbar-hy-engine"
+HY_ENGINE_URL="${SHADOWBAR_ENGINE_URL:-https://github.com/ang-XWBWZ/fcitx5-shadowbar/releases/latest/download/shadowbar-hy-engine-linux-amd64.tar.gz}"
 if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]] && [[ -x "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" ]]; then
     mkdir -p "$(dirname "${DEDICATED_DEST}")"
     install -m 755 "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" "${DEDICATED_DEST}"
+    if [[ -d "${BUILD_DIR}/dedicated-engine/npu" ]]; then
+        mkdir -p "$(dirname "${DEDICATED_DEST}")/npu"
+        cp -r "${BUILD_DIR}/dedicated-engine/npu/." "$(dirname "${DEDICATED_DEST}")/npu/"
+    fi
+elif [[ "${WITH_PREBUILT_ENGINE}" -eq 1 ]]; then
+    echo
+    echo "[ShadowBar] 正在下载官方 2bit 引擎 (shadowbar-hy-engine + NPU 固件)..."
+    TMP_HY_DIR="$(mktemp -d)"
+    if curl -fL --connect-timeout 15 --max-time 180 -o "${TMP_HY_DIR}/engine.tar.gz" "${HY_ENGINE_URL}" &&
+       tar -xzf "${TMP_HY_DIR}/engine.tar.gz" -C "${TMP_HY_DIR}"; then
+        EXTRACTED_HY="$(find "${TMP_HY_DIR}" -type f -name shadowbar-hy-engine -print -quit || true)"
+        if [[ -n "${EXTRACTED_HY}" ]]; then
+            install -Dm755 "${EXTRACTED_HY}" "${DEDICATED_DEST}"
+            EXTRACTED_DIR="$(dirname "${EXTRACTED_HY}")"
+            if [[ -d "${EXTRACTED_DIR}/npu" ]]; then
+                mkdir -p "$(dirname "${DEDICATED_DEST}")/npu"
+                cp -r "${EXTRACTED_DIR}/npu/." "$(dirname "${DEDICATED_DEST}")/npu/"
+            fi
+        fi
+    fi
+    rm -rf "${TMP_HY_DIR}"
 fi
 if [[ "${INSTALL_LLAMA_MODE}" == "prebuilt" ]]; then
     echo
-    echo "[ShadowBar] 正在安装专版 llama-server (Q2_0C + hunyuan-dense + Vulkan)..."
+    echo "[ShadowBar] 正在安装通用 llama-server..."
     "${ROOT_DIR}/scripts/build_llama_server.sh" --prebuilt "${ENGINE_DEST}"
 elif [[ "${INSTALL_LLAMA_MODE}" == "source" ]]; then
     echo
-    echo "[ShadowBar] 正在从源码编译专版 llama-server (Q2_0C + hunyuan-dense + Vulkan)..."
+    echo "[ShadowBar] 正在从源码编译通用 llama-server..."
     "${ROOT_DIR}/scripts/build_llama_server.sh" "${ENGINE_DEST}"
+fi
+
+DETECTED_2BIT_ENGINE=""
+if [[ -x "${DEDICATED_DEST}" ]]; then
+    DETECTED_2BIT_ENGINE="${DEDICATED_DEST}"
+elif [[ -x "${BIN_DEST}/shadowbar-hy-engine" ]]; then
+    DETECTED_2BIT_ENGINE="${BIN_DEST}/shadowbar-hy-engine"
+elif command -v shadowbar-hy-engine >/dev/null 2>&1; then
+    DETECTED_2BIT_ENGINE="$(command -v shadowbar-hy-engine)"
 fi
 
 DETECTED_ENGINE=""
@@ -125,18 +160,21 @@ elif [[ -x "${BIN_DEST}/shadowbar-llama-server" ]]; then
 elif command -v shadowbar-llama-server >/dev/null 2>&1; then
     DETECTED_ENGINE="$(command -v shadowbar-llama-server)"
 elif command -v llama-server >/dev/null 2>&1; then
-    DETECTED_ENGINE="$(command -v llama-server) (请确认支持 Q2_0C)"
+    DETECTED_ENGINE="$(command -v llama-server)"
 fi
 
 echo
-if [[ -n "${DETECTED_ENGINE}" ]]; then
-    echo "本地引擎: ✓ ${DETECTED_ENGINE} (用于 Hy-MT2-1.8B 2bit)"
+if [[ -n "${DETECTED_2BIT_ENGINE}" ]]; then
+    echo "本地 2bit 引擎: ✓ ${DETECTED_2BIT_ENGINE} (支持 Hy-MT2-1.8B Q2_0C + AVX-512 + XDNA2 NPU)"
 else
-    echo "本地引擎: ○ 尚未安装专版 llama-server (仅使用在线/词典模式可忽略)"
+    echo "本地 2bit 引擎: ○ 尚未安装 shadowbar-hy-engine (仅使用在线/词典模式可忽略)"
     echo "  如需离线使用腾讯混元 Hy-MT2-1.8B (2bit / Q2_0C)，可通过任一方式安装："
-    echo "    · 一键安装 (下载预编译或自动编译): ${ROOT_DIR}/scripts/install_user.sh --with-llama-server"
-    echo "    · 仅编译安装引擎: ${ROOT_DIR}/scripts/build_llama_server.sh"
+    echo "    · 下载预编译 2bit 引擎: ${ROOT_DIR}/scripts/install_user.sh --with-prebuilt-engine"
+    echo "    · 本机源码编译 2bit 引擎: ${ROOT_DIR}/scripts/install_user.sh --with-dedicated-engine"
     echo "    · 图形界面安装: shadowbar-float --settings -> 「混元 Hy-MT2 (2bit)」 -> 「⬇ 下载引擎」"
+fi
+if [[ -n "${DETECTED_ENGINE}" ]]; then
+    echo "通用 llama-server: ✓ ${DETECTED_ENGINE}"
 fi
 
 echo

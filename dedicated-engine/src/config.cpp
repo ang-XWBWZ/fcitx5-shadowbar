@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace shadowbar::hy_engine {
@@ -47,7 +48,9 @@ bool parseIsa(const std::string &v, IsaLevel &out) {
 bool parseBackend(const std::string &v, Backend &out) {
     std::string s = trim(v);
     for (auto &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "auto" || s == "hybrid" || s == "default") { out = Backend::Auto; return true; }
     if (s == "cpu") { out = Backend::Cpu; return true; }
+    if (s == "npu" || s == "xdna" || s == "npu+cpu") { out = Backend::Npu; return true; }
     if (s == "vulkan" || s == "gpu") { out = Backend::Vulkan; return true; }
     return false;
 }
@@ -60,7 +63,14 @@ void initDefaultConfig(HyEngineConfig &cfg) {
 
 std::string defaultConfigPath() { return homeDir() + "/.config/shadowbar/hy-engine.conf"; }
 
-const char *backendName(Backend b) { return b == Backend::Vulkan ? "vulkan" : "cpu"; }
+const char *backendName(Backend b) {
+    switch (b) {
+        case Backend::Auto: return "auto";
+        case Backend::Npu: return "npu";
+        case Backend::Vulkan: return "vulkan";
+        default: return "cpu";
+    }
+}
 const char *isaName(IsaLevel l) {
     switch (l) {
         case IsaLevel::Vnni: return "vnni";
@@ -93,6 +103,12 @@ bool loadConfigFile(const std::string &path, bool required, HyEngineConfig &cfg,
         else if (key == "slots") cfg.slots = static_cast<size_t>(std::max(1, std::atoi(val.c_str())));
         else if (key == "backend") parseBackend(val, cfg.backend);
         else if (key == "isa") parseIsa(val, cfg.isa);
+        else if (key == "npu_pdi") cfg.npu_pdi = val;
+        else if (key == "npu_insts") cfg.npu_insts = val;
+        else if (key == "npu_device") cfg.npu_device = val;
+        else if (key == "npu_mlp_slices") cfg.npu_mlp_slices = static_cast<size_t>(std::max(0, std::atoi(val.c_str())));
+        else if (key == "npu_down_chunks") cfg.npu_down_chunks = static_cast<size_t>(std::max(0, std::atoi(val.c_str())));
+        else if (key == "npu_attn") parseBool(val, cfg.npu_attn);
         else if (key == "idle_resident_sec" || key == "resident_sec") cfg.idle_resident_sec = std::atol(val.c_str());
         else if (key == "cache" || key == "cache_enabled") parseBool(val, cfg.cache_enabled);
         else if (key == "cache_ttl_sec" || key == "cache_ttl") cfg.cache_ttl_sec = std::atol(val.c_str());
@@ -118,9 +134,17 @@ bool applyConfigFlag(int argc, char **argv, int &i, HyEngineConfig &cfg) {
     if (a == "--ctx") { if (next(v)) cfg.ctx = static_cast<size_t>(std::max(256, std::atoi(v.c_str()))); return true; }
     if (a == "--slots") { if (next(v)) cfg.slots = static_cast<size_t>(std::max(1, std::atoi(v.c_str()))); return true; }
     if (a == "--backend") { if (next(v)) parseBackend(v, cfg.backend); return true; }
+    if (a == "--auto" || a == "--hybrid") { cfg.backend = Backend::Auto; return true; }
     if (a == "--cpu") { cfg.backend = Backend::Cpu; return true; }
+    if (a == "--npu") { cfg.backend = Backend::Npu; return true; }
     if (a == "--vulkan" || a == "--gpu") { cfg.backend = Backend::Vulkan; return true; }
     if (a == "--isa") { if (next(v)) parseIsa(v, cfg.isa); return true; }
+    if (a == "--npu-pdi") { if (next(v)) cfg.npu_pdi = v; return true; }
+    if (a == "--npu-insts") { if (next(v)) cfg.npu_insts = v; return true; }
+    if (a == "--npu-device") { if (next(v)) cfg.npu_device = v; return true; }
+    if (a == "--npu-mlp-slices") { if (next(v)) cfg.npu_mlp_slices = static_cast<size_t>(std::max(0, std::atoi(v.c_str()))); return true; }
+    if (a == "--npu-down-chunks") { if (next(v)) cfg.npu_down_chunks = static_cast<size_t>(std::max(0, std::atoi(v.c_str()))); return true; }
+    if (a == "--no-npu-attn") { cfg.npu_attn = false; return true; }
     if (a == "--idle-resident-sec" || a == "--resident-sec" || a == "--idle") { if (next(v)) cfg.idle_resident_sec = std::atol(v.c_str()); return true; }
     if (a == "--cache") { if (next(v)) parseBool(v, cfg.cache_enabled); return true; }
     if (a == "--no-cache") { cfg.cache_enabled = false; return true; }
@@ -142,6 +166,7 @@ std::string engineHelp(const char *argv0) {
       << "  --bench [threads]           算子微基准\n"
       << "  --inspect <model>           打印 GGUF 结构\n"
       << "  --caps | --version          打印 CPU 指令集 / 版本\n"
+      << "  --npu-probe [dev]           探测 XDNA2 NPU (/dev/accel/accel0)\n"
       << "  --npu-hetero <pdi> <insts> ... / --npu-prefill <pdi> <insts>\n\n"
       << "Options (CLI overrides config file):\n"
       << "  -h --h --help               显示本帮助\n"
@@ -152,15 +177,19 @@ std::string engineHelp(const char *argv0) {
       << "  --threads <n>               线程数 (默认 10)\n"
       << "  --ctx <n>                   单槽上下文 (默认 2048)\n"
       << "  --slots <n>                 并发槽位 (默认 16)\n"
-      << "  --cpu | --vulkan            后端选择 (本二进制为 CPU-only; --vulkan 会提示改用 llama-server)\n"
+      << "  --auto | --npu | --cpu | --vulkan\n"
+      << "                              后端选择 (默认 auto: 自动探测 XDNA2 NPU+CPU 异构, 无 NPU 回退 CPU)\n"
       << "  --isa <auto|vnni|bw|scalar> 显式指定 CPU 指令集路径 (默认 auto)\n"
+      << "  --npu-pdi <path> / --npu-insts <path>  手动指定 NPU 固件 (默认自动发现)\n"
+      << "  --npu-mlp-slices <n> / --npu-down-chunks <n> / --no-npu-attn\n"
       << "  --idle-resident-sec <n>     空闲 n 秒后卸载模型, 下次自动重载 (0=常驻, 默认 0)\n"
       << "  --cache <on|off> | --no-cache          翻译结果缓存开关 (默认 on)\n"
       << "  --cache-ttl <sec>           缓存 TTL 秒 (默认 3600)\n"
       << "  --cache-max <n>             缓存最大条目 (默认 100000)\n"
       << "  --cache-persist <on|off>    是否落盘 (默认 on)\n"
       << "  --cache-dir <path>          落盘目录 (默认 " << (homeDir() + "/.cache/shadowbar/hy-engine-cache") << ")\n\n"
-      << "Config file keys: model,host,port,threads,ctx,slots,backend,isa,idle_resident_sec,\n"
+      << "Config file keys: model,host,port,threads,ctx,slots,backend,isa,npu_pdi,npu_insts,\n"
+      << "                  npu_device,npu_mlp_slices,npu_down_chunks,npu_attn,idle_resident_sec,\n"
       << "                  cache,cache_ttl_sec,cache_max_entries,cache_persist,cache_dir\n";
     return o.str();
 }
@@ -201,6 +230,53 @@ std::string findDefaultModel() {
     return "";
 }
 
+bool findDefaultNpuArtifacts(std::string &pdi_out,
+                             std::string &insts_out,
+                             const char *argv0) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> roots;
+
+    // 1. Directory containing the running executable (/proc/self/exe, then argv0).
+    char exe_buf[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        const fs::path exe_dir = fs::path(std::string(exe_buf, static_cast<size_t>(n))).parent_path();
+        roots.push_back(exe_dir / "npu");
+        roots.push_back(exe_dir.parent_path() / "share" / "shadowbar" / "npu");
+    } else if (argv0 && argv0[0] != '\0') {
+        const fs::path exe_dir = fs::path(argv0).parent_path();
+        if (!exe_dir.empty()) {
+            roots.push_back(exe_dir / "npu");
+        }
+    }
+
+    // 2. XDG / user share & system share dirs.
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] != '\0') {
+        roots.push_back(fs::path(xdg) / "shadowbar" / "npu");
+    }
+    roots.push_back(fs::path(homeDir()) / ".local" / "share" / "shadowbar" / "npu");
+    roots.push_back(fs::path("/usr/local/share/shadowbar/npu"));
+    roots.push_back(fs::path("/usr/share/shadowbar/npu"));
+
+    // 3. Repository source tree relative to cwd.
+    roots.push_back(fs::path("dedicated-engine/npu/prebuilt"));
+    roots.push_back(fs::path("npu/prebuilt"));
+
+    const fs::path rel_sub = fs::path("q2_0c_gemm_2048x2048_b64");
+    for (const auto &r : roots) {
+        std::error_code ec;
+        const fs::path base = r / rel_sub;
+        const fs::path pdi = base / "kernel.pdi";
+        const fs::path insts = base / "insts.bin";
+        if (fs::is_regular_file(pdi, ec) && fs::is_regular_file(insts, ec)) {
+            pdi_out = pdi.string();
+            insts_out = insts.string();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool writeDefaultConfigIfMissing(const HyEngineConfig &cfg, std::string *writtenPath) {
     const std::string path = defaultConfigPath();
     std::error_code ec;
@@ -218,6 +294,11 @@ bool writeDefaultConfigIfMissing(const HyEngineConfig &cfg, std::string *written
     out << "slots = " << cfg.slots << std::endl;
     out << "backend = " << backendName(cfg.backend) << std::endl;
     out << "isa = " << isaName(cfg.isa) << std::endl;
+    if (!cfg.npu_pdi.empty()) out << "npu_pdi = " << cfg.npu_pdi << std::endl;
+    if (!cfg.npu_insts.empty()) out << "npu_insts = " << cfg.npu_insts << std::endl;
+    out << "npu_mlp_slices = " << cfg.npu_mlp_slices << std::endl;
+    out << "npu_down_chunks = " << cfg.npu_down_chunks << std::endl;
+    out << "npu_attn = " << (cfg.npu_attn ? "true" : "false") << std::endl;
     out << "idle_resident_sec = " << cfg.idle_resident_sec << std::endl;
     out << "cache = " << (cfg.cache_enabled ? "true" : "false") << std::endl;
     out << "cache_ttl_sec = " << cfg.cache_ttl_sec << std::endl;

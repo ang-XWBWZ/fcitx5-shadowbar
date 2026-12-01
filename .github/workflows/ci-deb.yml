@@ -82,63 +82,6 @@ jobs:
           name: fcitx5-shadowbar-${{ matrix.artifact_suffix }}
           path: dist/*.deb
 
-  build-llama-server:
-    runs-on: ubuntu-24.04
-    container:
-      image: debian:bookworm
-
-    steps:
-      - name: Install build & Vulkan toolchain dependencies
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            ca-certificates \
-            git \
-            cmake \
-            build-essential \
-            pkgconf \
-            binutils \
-            libvulkan-dev \
-            spirv-headers \
-            glslc \
-            glslang-tools
-          if [ ! -e /usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && \
-             [ ! -e /usr/lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake ] && \
-             [ ! -e /usr/share/SPIRV-Headers/cmake/SPIRV-HeadersConfig.cmake ]; then
-            mkdir -p /usr/local/lib/cmake/SPIRV-Headers
-            printf '%s\n' \
-              'if(NOT TARGET SPIRV-Headers::SPIRV-Headers)' \
-              '  add_library(SPIRV-Headers::SPIRV-Headers INTERFACE IMPORTED)' \
-              '  set_target_properties(SPIRV-Headers::SPIRV-Headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "/usr/include")' \
-              'endif()' \
-              > /usr/local/lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake
-          fi
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build patched llama-server (Q2_0C + Vulkan)
-        env:
-          GGML_VULKAN: "ON"
-          GGML_NATIVE: "OFF"
-        run: |
-          mkdir -p dist
-          chmod +x scripts/build_llama_server.sh
-          ./scripts/build_llama_server.sh dist/llama-server
-          ldd dist/llama-server
-          tar -C dist -czf dist/shadowbar-llama-server-linux-amd64.tar.gz llama-server
-          (cd dist && sha256sum shadowbar-llama-server-linux-amd64.tar.gz > shadowbar-llama-server-linux-amd64.tar.gz.sha256)
-          ls -lh dist/
-
-      - name: Upload llama-server engine tarball
-        uses: actions/upload-artifact@v4
-        with:
-          name: shadowbar-llama-server-linux-amd64
-          path: |
-            dist/shadowbar-llama-server-linux-amd64.tar.gz
-            dist/shadowbar-llama-server-linux-amd64.tar.gz.sha256
-
   build-dedicated-engine:
     runs-on: ubuntu-24.04
     container:
@@ -163,7 +106,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build and test dedicated Hy-MT2 engine (shadowbar-hy-engine)
+      - name: Build and test dedicated 2-bit Hy-MT2 engine (shadowbar-hy-engine)
         run: |
           cmake -S . -B build-dedicated \
             -DCMAKE_BUILD_TYPE=Release \
@@ -177,12 +120,16 @@ jobs:
           mkdir -p dist
           install -Dm755 build-dedicated/dedicated-engine/shadowbar-hy-engine dist/shadowbar-hy-engine
           strip --strip-unneeded dist/shadowbar-hy-engine || true
+          if [ -d build-dedicated/dedicated-engine/npu ]; then
+            mkdir -p dist/npu
+            cp -r build-dedicated/dedicated-engine/npu/. dist/npu/
+          fi
           ldd dist/shadowbar-hy-engine
-          tar -C dist -czf dist/shadowbar-hy-engine-linux-amd64.tar.gz shadowbar-hy-engine
+          tar -C dist -czf dist/shadowbar-hy-engine-linux-amd64.tar.gz shadowbar-hy-engine $( [ -d dist/npu ] && echo npu )
           (cd dist && sha256sum shadowbar-hy-engine-linux-amd64.tar.gz > shadowbar-hy-engine-linux-amd64.tar.gz.sha256)
           ls -lh dist/
 
-      - name: Upload dedicated engine tarball
+      - name: Upload dedicated 2-bit engine tarball
         uses: actions/upload-artifact@v4
         with:
           name: shadowbar-hy-engine-linux-amd64
@@ -191,7 +138,7 @@ jobs:
             dist/shadowbar-hy-engine-linux-amd64.tar.gz.sha256
 
   release:
-    needs: [build-test-deb, build-llama-server, build-dedicated-engine]
+    needs: [build-test-deb, build-dedicated-engine]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -210,7 +157,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          (cd release-assets && sha256sum *.deb shadowbar-llama-server-linux-amd64.tar.gz shadowbar-hy-engine-linux-amd64.tar.gz > SHA256SUMS.txt)
+          (cd release-assets && sha256sum *.deb shadowbar-hy-engine-linux-amd64.tar.gz > SHA256SUMS.txt)
           ls -lh release-assets/
           if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/* --repo "${REPO}" --clobber

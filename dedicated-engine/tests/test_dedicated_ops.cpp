@@ -1,4 +1,5 @@
 #include "hy_engine/bpe_tokenizer.hpp"
+#include "hy_engine/config.hpp"
 #include "hy_engine/cpu_caps.hpp"
 #include "hy_engine/gguf_loader.hpp"
 #include "hy_engine/http_server.hpp"
@@ -477,6 +478,34 @@ void testQ6KBatchedGemmParity() {
     }
 }
 
+void testConfigAndNpuDiscovery() {
+    HyEngineConfig cfg;
+    initDefaultConfig(cfg);
+    assert(cfg.backend == Backend::Auto);
+    assert(cfg.npu_mlp_slices == 4);
+    assert(cfg.npu_down_chunks == 2);
+    assert(cfg.npu_attn == true);
+
+    char arg0[] = "test_dedicated_ops";
+    char f_cpu[] = "--cpu";
+    char f_npu[] = "--npu";
+    char f_slices[] = "--npu-mlp-slices";
+    char v_slices[] = "6";
+    char f_down[] = "--npu-down-chunks";
+    char v_down[] = "3";
+    char f_noattn[] = "--no-npu-attn";
+    char *argv_test[] = {arg0, f_cpu, f_npu, f_slices, v_slices, f_down, v_down, f_noattn};
+    for (int i = 1; i < 8; ++i) {
+        assert(applyConfigFlag(8, argv_test, i, cfg));
+    }
+    assert(cfg.backend == Backend::Npu);
+    assert(cfg.npu_mlp_slices == 6);
+    assert(cfg.npu_down_chunks == 3);
+    assert(cfg.npu_attn == false);
+    assert(std::string(backendName(Backend::Auto)) == "auto");
+    assert(std::string(backendName(Backend::Npu)) == "npu");
+}
+
 } // namespace
 
 int main() {
@@ -490,6 +519,7 @@ int main() {
     testXdnaPacketEncodingAndDeviceProbe();
     testGemmKTileChunkSplitting();
     testQ6KBatchedGemmParity();
+    testConfigAndNpuDiscovery();
     std::cout << "ALL dedicated_ops M3 tests PASSED.\n";
     return 0;
 }

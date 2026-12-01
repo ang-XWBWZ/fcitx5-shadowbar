@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     assert(normalizeTyBackend("weird") == "auto");
     assert(normalizeTyEngineMode("general") == "general");
     assert(normalizeTyEngineMode("DEDICATED") == "dedicated");
-    assert(normalizeTyEngineMode("unknown") == "general");
+    assert(normalizeTyEngineMode("unknown") == "dedicated");
     assert(normalizeTyRuntimeBackend("dedicated") == "dedicated");
     assert(normalizeTyRuntimeBackend("vulkan") == "vulkan");
     assert(tyBackendGpuLayers("auto") == 99);
@@ -114,9 +114,9 @@ int main(int argc, char **argv) {
            tyDownloadUrl("2bit", "huggingface"));
     assert(tyDownloadUrl("custom", "huggingface").isEmpty());
     assert(!tyEngineDownloadUrl("huggingface").isEmpty());
-    assert(tyEngineDownloadUrl("huggingface").contains("shadowbar-llama-server-linux-amd64.tar.gz"));
+    assert(tyEngineDownloadUrl("huggingface").contains("shadowbar-hy-engine-linux-amd64.tar.gz"));
     assert(tyEngineRequirementSummary().contains("Q2_0C"));
-    assert(tyEngineRequirementSummary().contains("1e411d8"));
+    assert(tyEngineRequirementSummary().contains("shadowbar-hy-engine"));
     assert(defaultTyServerInstallPath().endsWith("/bin/llama-server"));
 
     const QStringList args_auto = buildTyServerArgs("/tmp/m.gguf", 18081, 0);

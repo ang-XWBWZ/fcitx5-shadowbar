@@ -5,8 +5,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 
 INSTALL_LLAMA_MODE="none"
+WITH_DEDICATED_ENGINE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --with-dedicated-engine)
+            WITH_DEDICATED_ENGINE=1
+            shift
+            ;;
         --with-llama-server)
             INSTALL_LLAMA_MODE="prebuilt"
             shift
@@ -17,13 +22,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             cat <<EOF
-Usage: $0 [--with-llama-server | --build-llama-server]
+Usage: $0 [--with-dedicated-engine] [--with-llama-server | --build-llama-server]
 
 Options:
-  --with-llama-server   Also install the patched llama-server (Q2_0C + Vulkan) to
-                        /usr/local/bin/shadowbar-llama-server (downloads prebuilt
-                        release archive first, or builds from source on fallback).
-  --build-llama-server  Force compiling the patched llama-server from source.
+  --with-dedicated-engine Build and install the official 2bit engine (shadowbar-hy-engine +
+                          XDNA2 NPU firmware) to /usr/local/bin/shadowbar-hy-engine.
+  --with-llama-server     Also install optional general-purpose llama-server to
+                          /usr/local/bin/shadowbar-llama-server.
+  --build-llama-server    Compile general-purpose llama-server from source.
 EOF
             exit 0
             ;;
@@ -34,7 +40,11 @@ EOF
     esac
 done
 
-cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}"
+CMAKE_ARGS=(-S "${ROOT_DIR}" -B "${BUILD_DIR}")
+if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]]; then
+    CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Release -DBUILD_DEDICATED_ENGINE=ON)
+fi
+cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j
 
 echo "[ShadowBar] 安装 Fcitx5 模块到系统目录 (需要 sudo)..."
@@ -42,6 +52,14 @@ sudo cmake --install "${BUILD_DIR}"
 
 if [[ -f "${BUILD_DIR}/cli-sim/shadowbar-sim" ]]; then
     sudo install -m 755 "${BUILD_DIR}/cli-sim/shadowbar-sim" /usr/local/bin/shadowbar-sim
+fi
+if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]] && [[ -x "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" ]]; then
+    sudo install -m 755 "${BUILD_DIR}/dedicated-engine/shadowbar-hy-engine" /usr/local/bin/shadowbar-hy-engine
+    if [[ -d "${BUILD_DIR}/dedicated-engine/npu" ]]; then
+        sudo mkdir -p /usr/local/share/shadowbar/npu
+        sudo cp -r "${BUILD_DIR}/dedicated-engine/npu/." /usr/local/share/shadowbar/npu/
+    fi
+    echo "[ShadowBar] 已安装 2bit 专用引擎到 /usr/local/bin/shadowbar-hy-engine"
 fi
 
 CFG_DEST="${XDG_CONFIG_HOME:-${HOME}/.config}/shadowbar"

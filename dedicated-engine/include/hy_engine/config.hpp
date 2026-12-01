@@ -2,11 +2,12 @@
 
 #include "hy_engine/cpu_caps.hpp"
 
+#include <cstddef>
 #include <string>
 
 namespace shadowbar::hy_engine {
 
-enum class Backend { Cpu, Vulkan };
+enum class Backend { Auto, Cpu, Npu, Vulkan };
 
 /// Runtime configuration for the dedicated engine (from config file + CLI).
 struct HyEngineConfig {
@@ -18,8 +19,16 @@ struct HyEngineConfig {
     size_t ctx = 2048;
     size_t slots = 16;
 
-    Backend backend = Backend::Cpu;
+    Backend backend = Backend::Auto;
     IsaLevel isa = IsaLevel::Auto;
+
+    // NPU + CPU heterogeneous prefill/batch configuration (`Backend::Auto` / `Backend::Npu`).
+    std::string npu_pdi;
+    std::string npu_insts;
+    std::string npu_device = "/dev/accel/accel0";
+    size_t npu_mlp_slices = 4;
+    size_t npu_down_chunks = 2;
+    bool npu_attn = true;
 
     /// 0 = keep model resident forever; >0 = unload after N idle seconds, auto-reload on next request.
     long idle_resident_sec = 0;
@@ -39,6 +48,11 @@ std::string defaultConfigPath();
 
 /// Searches standard model dirs for a usable .gguf (prefers Hy-MT2-1.8B-2Bit).
 std::string findDefaultModel();
+
+/// Searches standard NPU firmware dirs for prebuilt `kernel.pdi` and `insts.bin`.
+bool findDefaultNpuArtifacts(std::string &pdi_out,
+                             std::string &insts_out,
+                             const char *argv0 = nullptr);
 
 /// If the default config file does not exist, writes one from cfg. Returns true if written.
 bool writeDefaultConfigIfMissing(const HyEngineConfig &cfg, std::string *writtenPath = nullptr);
