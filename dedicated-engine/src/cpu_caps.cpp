@@ -1,8 +1,14 @@
 #include "hy_engine/cpu_caps.hpp"
 
+#include <atomic>
 #include <sstream>
 
 namespace shadowbar::hy_engine {
+
+namespace { std::atomic<IsaLevel> g_isa{IsaLevel::Auto}; }
+
+void setIsaLevel(IsaLevel level) { g_isa.store(level, std::memory_order_relaxed); }
+IsaLevel isaLevel() { return g_isa.load(std::memory_order_relaxed); }
 
 CpuCapabilities detectCpuCapabilities() {
     CpuCapabilities caps;

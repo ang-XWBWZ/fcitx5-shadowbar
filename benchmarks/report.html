@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hy-MT2 引擎基准报告</title>
+<style>
+:root{ color-scheme: dark; --bg:#0e1117; --panel:#161b24; --panel2:#1d2430; --line:#2a3342; --txt:#e6ebf2; --muted:#8a94a6; --accent:#4c9aff; --good:#3fb950; --warn:#d29922; --bad:#f85149; }
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%, #1a2233 0%, var(--bg) 55%);color:var(--txt);font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-inline-size:1120px;margin-inline:auto;padding:32px 20px 64px}
+header h1{font-size:clamp(1.5rem,3vw,2.2rem);margin:0 0 6px;letter-spacing:-.02em}
+header p{margin:0;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-block-start:16px}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:12.5px;color:#c3ccd9}
+.chip b{color:var(--accent);font-weight:600}
+section{margin-block-start:32px}
+h2{font-size:1.15rem;margin:0 0 4px;display:flex;align-items:center;gap:8px}
+h2 .dot{inline-size:8px;block-size:8px;border-radius:50%;background:var(--accent)}
+.lead{color:var(--muted);margin:0 0 16px;font-size:13.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.card .k{color:var(--muted);font-size:12.5px}
+.card .v{font-size:1.9rem;font-weight:700;letter-spacing:-.02em;margin-block:2px}
+.card .s{font-size:12px;color:var(--muted)}
+.chart{inline-size:100%;block-size:auto;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:8px}
+.grid{stroke:#232c3a;stroke-width:1}
+.axis{fill:var(--muted);font-size:11px}
+.val{fill:var(--txt);font-size:11px;font-weight:600}
+.val.big{font-size:14px}
+.legend{fill:#c3ccd9;font-size:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:6px}
+.table-wrapper{overflow:auto;max-block-size:min(640px,80vh);container-type:inline-size;border-radius:14px}
+table{border-collapse:separate;border-spacing:0;inline-size:100%;font-size:13px}
+caption{text-align:start;padding:12px 14px;color:var(--muted);font-size:12.5px}
+thead{position:sticky;inset-block-start:0;z-index:2}
+thead th{background:#202836;color:#cfd8e6;text-align:start;padding:10px 12px;font-weight:600;border-block-end:1px solid var(--line);white-space:nowrap}
+tbody th{position:sticky;inset-inline-start:0;background:#1a212c;text-align:start;padding:10px 12px;font-weight:600;z-index:1;border-block-end:1px solid var(--line)}
+tbody td{padding:10px 12px;border-block-end:1px solid #212a37;white-space:nowrap;color:#d7dee8}
+tbody tr:hover td,tbody tr:hover th{background:#202a38}
+.muted{color:var(--muted);font-weight:400;font-size:11.5px}
+@container (width < 720px){
+  table,thead,tbody,tr,th,td{display:block}
+  thead{display:none}
+  tbody tr{margin-block-end:14px;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  tbody th{position:static;background:#202836;white-space:normal}
+  tbody td{display:flex;justify-content:space-between;gap:16px;white-space:normal}
+  tbody td::before{content:attr(data-label);color:var(--muted);font-weight:600}
+}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media (max-width:780px){.grid2{grid-template-columns:1fr}}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
+.b-ok{background:rgba(63,185,80,.15);color:var(--good)}
+.b-warn{background:rgba(210,153,34,.15);color:var(--warn)}
+.b-bad{background:rgba(248,81,73,.15);color:var(--bad)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 18px;font-size:13.5px;margin:0}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0}
+.note{background:rgba(210,153,34,.08);border:1px solid rgba(210,153,34,.35);border-radius:12px;padding:14px 16px;font-size:13.5px}
+code{background:#0b0f16;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+footer{margin-block-start:40px;color:var(--muted);font-size:12px;border-block-start:1px solid var(--line);padding-block-start:16px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Hy-MT2-1.8B-2Bit 翻译引擎 · 性能基准与极限压测</h1>
+  <p>CPU（专用 / 通用）· Vulkan GPU · NPU · 混合多实例 — 本机实测</p>
+  <div class="chips">
+    <span class="chip">CPU <b>AMD Ryzen AI 9 H 365</b> 10C/20T</span>
+    <span class="chip">GPU <b>Radeon 880M</b> (RADV)</span>
+    <span class="chip">NPU <b>XDNA2 / AIE2p</b> 58 TOPS</span>
+    <span class="chip">模型 <b>Hy-MT2-1.8B-2Bit</b> Q2_0C · 573MB</span>
+    <span class="chip">语料 <b>12 条</b> 中英互译（短/中/长/技术/Markdown/UI）</span>
+  </div>
+</header>
+
+<section>
+  <h2><span class="dot"></span>结论速览</h2>
+  <p class="lead">峰值（c=32 持续 30s，max_tokens=128）</p>
+  <div class="cards">
+    <div class="card"><div class="k">CPU · 专用引擎</div><div class="v" style="color:#4c9aff">180.9 <span style="font-size:.9rem">tok/s</span></div><div class="s">3.46 req/s · TTFT 4818ms · 0% 错误</div></div>
+    <div class="card"><div class="k">Vulkan GPU</div><div class="v" style="color:#ff7a45">216.5 <span style="font-size:.9rem">tok/s</span></div><div class="s">4.19 req/s · TTFT 3693ms · 0% 错误</div></div>
+    <div class="card"><div class="k">CPU · 通用 llama-server</div><div class="v" style="color:#8a94a6">80.9 <span style="font-size:.9rem">tok/s</span></div><div class="s">1.59 req/s · TTFT 9577ms · 0% 错误</div></div>
+    <div class="card"><div class="k">混合多实例（CPU+GPU）</div><div class="v" style="color:#3fb950">144.2 <span style="font-size:.9rem">tok/s</span></div><div class="s">2.85 req/s 聚合 · 0% 错误</div></div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="dot"></span>单实例吞吐随并发扩展</h2>
+  <p class="lead">每点 15s 压测（c=32 为 30s 极限压测）；纵轴为完成 tokens/s，越高越好。</p>
+  <svg viewBox="0 0 760 300" role="img" aria-label="吞吐 tokens/s 随并发变化" class="chart"><line x1="52" y1="260" x2="744" y2="260" class="grid"/><text x="44" y="264" class="axis" text-anchor="end">0</text><line x1="52" y1="207.3913043478261" x2="744" y2="207.3913043478261" class="grid"/><text x="44" y="211.3913043478261" class="axis" text-anchor="end">50</text><line x1="52" y1="154.7826086956522" x2="744" y2="154.7826086956522" class="grid"/><text x="44" y="158.7826086956522" class="axis" text-anchor="end">100</text><line x1="52" y1="102.17391304347827" x2="744" y2="102.17391304347827" class="grid"/><text x="44" y="106.17391304347827" class="axis" text-anchor="end">150</text><line x1="52" y1="49.56521739130436" x2="744" y2="49.56521739130436" class="grid"/><text x="44" y="53.56521739130436" class="axis" text-anchor="end">200</text><text x="52" y="280" class="axis" text-anchor="middle">c=1</text><text x="225" y="280" class="axis" text-anchor="middle">c=4</text><text x="398" y="280" class="axis" text-anchor="middle">c=8</text><text x="571" y="280" class="axis" text-anchor="middle">c=16</text><text x="744" y="280" class="axis" text-anchor="middle">c=32</text><polyline fill="none" stroke="#4c9aff" stroke-width="2.5" points="52,191.41930434782608 225,131.7820869565217 398,95.56626086956523 571,81.81434782608697 744,69.65121739130434"/><circle cx="52" cy="191.41930434782608" r="3.5" fill="#4c9aff"/><text x="52" y="182.41930434782608" class="val" text-anchor="middle">65.18</text><circle cx="225" cy="131.7820869565217" r="3.5" fill="#4c9aff"/><text x="225" y="122.78208695652171" class="val" text-anchor="middle">121.86</text><circle cx="398" cy="95.56626086956523" r="3.5" fill="#4c9aff"/><text x="398" y="86.56626086956523" class="val" text-anchor="middle">156.28</text><circle cx="571" cy="81.81434782608697" r="3.5" fill="#4c9aff"/><text x="571" y="72.81434782608697" class="val" text-anchor="middle">169.35</text><circle cx="744" cy="69.65121739130434" r="3.5" fill="#4c9aff"/><text x="744" y="60.65121739130434" class="val" text-anchor="middle">180.91</text><polyline fill="none" stroke="#8a94a6" stroke-width="2.5" points="52,185.0326086956522 225,191.22991304347826 398,193.8498260869565 571,179.70860869565217 744,174.90017391304352"/><circle cx="52" cy="185.0326086956522" r="3.5" fill="#8a94a6"/><text x="52" y="176.0326086956522" class="val" text-anchor="middle">71.25</text><circle cx="225" cy="191.22991304347826" r="3.5" fill="#8a94a6"/><text x="225" y="182.22991304347826" class="val" text-anchor="middle">65.36</text><circle cx="398" cy="193.8498260869565" r="3.5" fill="#8a94a6"/><text x="398" y="184.8498260869565" class="val" text-anchor="middle">62.87</text><circle cx="571" cy="179.70860869565217" r="3.5" fill="#8a94a6"/><text x="571" y="170.70860869565217" class="val" text-anchor="middle">76.31</text><circle cx="744" cy="174.90017391304352" r="3.5" fill="#8a94a6"/><text x="744" y="165.90017391304352" class="val" text-anchor="middle">80.88</text><polyline fill="none" stroke="#ff7a45" stroke-width="2.5" points="52,177.53060869565218 225,158.09695652173914 398,141.39895652173914 571,55.56260869565216 744,32.162260869565216"/><circle cx="52" cy="177.53060869565218" r="3.5" fill="#ff7a45"/><text x="52" y="168.53060869565218" class="val" text-anchor="middle">78.38</text><circle cx="225" cy="158.09695652173914" r="3.5" fill="#ff7a45"/><text x="225" y="149.09695652173914" class="val" text-anchor="middle">96.85</text><circle cx="398" cy="141.39895652173914" r="3.5" fill="#ff7a45"/><text x="398" y="132.39895652173914" class="val" text-anchor="middle">112.72</text><circle cx="571" cy="55.56260869565216" r="3.5" fill="#ff7a45"/><text x="571" y="46.56260869565216" class="val" text-anchor="middle">194.3</text><circle cx="744" cy="32.162260869565216" r="3.5" fill="#ff7a45"/><text x="744" y="23.162260869565216" class="val" text-anchor="middle">216.54</text><rect x="52" y="284" width="12" height="12" rx="2" fill="#4c9aff"/><text x="70" y="295" class="legend">CPU · 专用引擎</text><rect x="262" y="284" width="12" height="12" rx="2" fill="#8a94a6"/><text x="280" y="295" class="legend">CPU · 通用引擎</text><rect x="472" y="284" width="12" height="12" rx="2" fill="#ff7a45"/><text x="490" y="295" class="legend">Vulkan GPU</text></svg>
+</section>
+
+<section>
+  <h2><span class="dot"></span>极限压测 · 峰值对比（c=32，30s）</h2>
+  <p class="lead">16 个并发槽位以上的持续高并发，考察吞吐天花板与稳定性。</p>
+  <div class="grid2">
+    <div class="panel"><svg viewBox="0 0 760 260" role="img" aria-label="峰值压测 tokens/s" class="chart"><rect x="90" y="62.68695652173912" width="120" height="157.31304347826088" rx="6" fill="#4c9aff"/><text x="150" y="52.68695652173912" class="val big" text-anchor="middle">180.91 tok/s</text><text x="150" y="240" class="legend" text-anchor="middle">CPU · 专用引擎</text><text x="150" y="236" class="axis" text-anchor="middle">3.46 req/s · ttft 4817.8ms</text><rect x="200" y="149.66956521739132" width="120" height="70.33043478260869" rx="6" fill="#8a94a6"/><text x="260" y="139.66956521739132" class="val big" text-anchor="middle">80.88 tok/s</text><text x="260" y="240" class="legend" text-anchor="middle">CPU · 通用引擎</text><text x="260" y="236" class="axis" text-anchor="middle">1.59 req/s · ttft 9577ms</text><rect x="310" y="31.704347826086945" width="120" height="188.29565217391306" rx="6" fill="#ff7a45"/><text x="370" y="21.704347826086945" class="val big" text-anchor="middle">216.54 tok/s</text><text x="370" y="240" class="legend" text-anchor="middle">Vulkan GPU</text><text x="370" y="236" class="axis" text-anchor="middle">4.19 req/s · ttft 3693.3ms</text></svg></div>
+    <div class="panel" style="padding:14px">
+      <table style="font-size:12.5px">
+        <caption>峰值指标（c=32）</caption>
+        <thead><tr><th>后端</th><th>req/s</th><th>tok/s</th><th>TTFT p50</th><th>延迟 p99</th><th>错误率</th></tr></thead>
+        <tbody><tr><th scope="row">CPU · 专用引擎</th><td data-label="req/s">3.46</td><td data-label="tok/s">180.91</td><td data-label="TTFT p50">4817.8 ms</td><td data-label="延迟 p99">16469.2 ms</td><td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎</th><td data-label="req/s">1.59</td><td data-label="tok/s">80.88</td><td data-label="TTFT p50">9577 ms</td><td data-label="延迟 p99">32093.9 ms</td><td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU</th><td data-label="req/s">4.19</td><td data-label="tok/s">216.54</td><td data-label="TTFT p50">3693.3 ms</td><td data-label="延迟 p99">12483.8 ms</td><td data-label="错误率">0.0%</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="dot"></span>全量结果表</h2>
+  <p class="lead">并发扫描 c=1/4/8/16（各 15s）+ 极限 c=32（30s）；均为流式 chat 请求，预热量 2。</p>
+  <div class="table-wrapper" tabindex="0" role="region" aria-label="全量基准结果">
+    <table>
+      <caption>Hy-MT2-1.8B-2Bit 各后端并发扫描与极限压测（max_tokens=128）</caption>
+      <thead><tr><th>后端</th><th>并发</th><th>场景</th><th>成功请求</th><th>req/s</th><th>tok/s</th><th>TTFT p50</th><th>延迟 p50</th><th>延迟 p99</th><th>错误率</th></tr></thead>
+      <tbody><tr><th scope="row">CPU · 专用引擎<br><span class="muted">shadowbar-hy-engine</span></th>
+        <td data-label="并发">1 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">20</td>
+        <td data-label="req/s">1.24</td>
+        <td data-label="tok/s">65.18</td>
+        <td data-label="TTFT p50">131 ms</td>
+        <td data-label="延迟 p50">899.7 ms</td>
+        <td data-label="延迟 p99">1934.9 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 专用引擎<br><span class="muted">shadowbar-hy-engine</span></th>
+        <td data-label="并发">4 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">38</td>
+        <td data-label="req/s">2.43</td>
+        <td data-label="tok/s">121.86</td>
+        <td data-label="TTFT p50">140.4 ms</td>
+        <td data-label="延迟 p50">1331.2 ms</td>
+        <td data-label="延迟 p99">3973.5 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 专用引擎<br><span class="muted">shadowbar-hy-engine</span></th>
+        <td data-label="并发">8 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">52</td>
+        <td data-label="req/s">3.11</td>
+        <td data-label="tok/s">156.28</td>
+        <td data-label="TTFT p50">181.5 ms</td>
+        <td data-label="延迟 p50">2250.7 ms</td>
+        <td data-label="延迟 p99">5971.2 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 专用引擎<br><span class="muted">shadowbar-hy-engine</span></th>
+        <td data-label="并发">16 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">60</td>
+        <td data-label="req/s">3.24</td>
+        <td data-label="tok/s">169.35</td>
+        <td data-label="TTFT p50">380.6 ms</td>
+        <td data-label="延迟 p50">4067 ms</td>
+        <td data-label="延迟 p99">10303.1 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 专用引擎<br><span class="muted">shadowbar-hy-engine</span></th>
+        <td data-label="并发">32 (30s)</td>
+        <td data-label="场景">极限压测</td>
+        <td data-label="成功请求">132</td>
+        <td data-label="req/s">3.46</td>
+        <td data-label="tok/s">180.91</td>
+        <td data-label="TTFT p50">4817.8 ms</td>
+        <td data-label="延迟 p50">8212.7 ms</td>
+        <td data-label="延迟 p99">16469.2 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎<br><span class="muted">llama-server -ngl 0</span></th>
+        <td data-label="并发">1 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">21</td>
+        <td data-label="req/s">1.36</td>
+        <td data-label="tok/s">71.25</td>
+        <td data-label="TTFT p50">93.8 ms</td>
+        <td data-label="延迟 p50">664.7 ms</td>
+        <td data-label="延迟 p99">2044.6 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎<br><span class="muted">llama-server -ngl 0</span></th>
+        <td data-label="并发">4 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">22</td>
+        <td data-label="req/s">1.24</td>
+        <td data-label="tok/s">65.36</td>
+        <td data-label="TTFT p50">103.7 ms</td>
+        <td data-label="延迟 p50">2681.4 ms</td>
+        <td data-label="延迟 p99">7194.7 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎<br><span class="muted">llama-server -ngl 0</span></th>
+        <td data-label="并发">8 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">23</td>
+        <td data-label="req/s">1.18</td>
+        <td data-label="tok/s">62.87</td>
+        <td data-label="TTFT p50">214.4 ms</td>
+        <td data-label="延迟 p50">5769.9 ms</td>
+        <td data-label="延迟 p99">15305.2 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎<br><span class="muted">llama-server -ngl 0</span></th>
+        <td data-label="并发">16 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">37</td>
+        <td data-label="req/s">1.48</td>
+        <td data-label="tok/s">76.31</td>
+        <td data-label="TTFT p50">369.5 ms</td>
+        <td data-label="延迟 p50">8439.9 ms</td>
+        <td data-label="延迟 p99">22709.2 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">CPU · 通用引擎<br><span class="muted">llama-server -ngl 0</span></th>
+        <td data-label="并发">32 (30s)</td>
+        <td data-label="场景">极限压测</td>
+        <td data-label="成功请求">77</td>
+        <td data-label="req/s">1.59</td>
+        <td data-label="tok/s">80.88</td>
+        <td data-label="TTFT p50">9577 ms</td>
+        <td data-label="延迟 p50">16359.5 ms</td>
+        <td data-label="延迟 p99">32093.9 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU<br><span class="muted">llama-server -ngl 999 · Radeon 880M</span></th>
+        <td data-label="并发">1 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">23</td>
+        <td data-label="req/s">1.47</td>
+        <td data-label="tok/s">78.38</td>
+        <td data-label="TTFT p50">76.1 ms</td>
+        <td data-label="延迟 p50">698.4 ms</td>
+        <td data-label="延迟 p99">1692.2 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU<br><span class="muted">llama-server -ngl 999 · Radeon 880M</span></th>
+        <td data-label="并发">4 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">31</td>
+        <td data-label="req/s">1.91</td>
+        <td data-label="tok/s">96.85</td>
+        <td data-label="TTFT p50">102.6 ms</td>
+        <td data-label="延迟 p50">1833.8 ms</td>
+        <td data-label="延迟 p99">5192.4 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU<br><span class="muted">llama-server -ngl 999 · Radeon 880M</span></th>
+        <td data-label="并发">8 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">40</td>
+        <td data-label="req/s">2.28</td>
+        <td data-label="tok/s">112.72</td>
+        <td data-label="TTFT p50">133.8 ms</td>
+        <td data-label="延迟 p50">2821.7 ms</td>
+        <td data-label="延迟 p99">8631.7 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU<br><span class="muted">llama-server -ngl 999 · Radeon 880M</span></th>
+        <td data-label="并发">16 (15s)</td>
+        <td data-label="场景">并发扫描</td>
+        <td data-label="成功请求">74</td>
+        <td data-label="req/s">3.76</td>
+        <td data-label="tok/s">194.3</td>
+        <td data-label="TTFT p50">175 ms</td>
+        <td data-label="延迟 p50">3346.5 ms</td>
+        <td data-label="延迟 p99">9059.6 ms</td>
+        <td data-label="错误率">0.0%</td></tr>
+<tr><th scope="row">Vulkan GPU<br><span class="muted">llama-server -ngl 999 · Radeon 880M</span></th>
+        <td data-label="并发">32 (30s)</td>
+        <td data-label="场景">极限压测</td>
+        <td data-label="成功请求">162</td>
+        <td data-label="req/s">4.19</td>
+        <td data-label="tok/s">216.54</td>
+        <td data-label="TTFT p50">3693.3 ms</td>
+        <td data-label="延迟 p50">6435.6 ms</td>
+        <td data-label="延迟 p99">12483.8 ms</td>
+        <td data-label="错误率">0.0%</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2><span class="dot"></span>混合多实例（CPU + Vulkan 同时跑）</h2>
+  <p class="lead">一个 CPU 实例（-ngl 0）+ 一个 Vulkan 实例（-ngl 999）同时启动，各 8 并发、持续 30s。</p>
+  <div class="cards">
+    <div class="card"><div class="k">CPU 实例</div><div class="v">63.58 <span style="font-size:.8rem">tok/s</span></div><div class="s">1.25 req/s · TTFT p50 237.2ms · 延迟 p50 5616.7ms</div></div>
+    <div class="card"><div class="k">Vulkan 实例</div><div class="v">80.64 <span style="font-size:.8rem">tok/s</span></div><div class="s">1.6 req/s · TTFT p50 255.3ms · 延迟 p50 4257.4ms</div></div>
+    <div class="card"><div class="k">聚合吞吐</div><div class="v" style="color:#3fb950">144.2 <span style="font-size:.8rem">tok/s</span></div><div class="s">2.85 req/s · 两个实例 0 错误</div></div>
+  </div>
+  <p class="lead" style="margin-block-start:12px">对比单独运行 c=8：CPU 63 tok/s、Vulkan 113 tok/s。混跑时 CPU 基本不变，Vulkan 因与 CPU 实例争抢宿主 CPU 线程（prompt 处理）从 113 降到 81，但聚合仍高于任一单实例。</p>
+</section>
+
+<section>
+  <h2><span class="dot"></span>NPU 状态</h2>
+  <p class="lead">AMD XDNA2 NPU 硬件与驱动已就绪，但专用引擎的 NPU 计算内核尚未产出。</p>
+  <div class="grid2">
+    <div class="panel" style="padding:16px">
+      <p style="margin:0 0 10px"><span class="badge b-ok">硬件/驱动可用</span></p>
+      <dl class="kv">
+        <dt>设备</dt><dd>/dev/accel/accel0 · amdxdna</dd>
+        <dt>架构</dt><dd>XDNA AIE2p (aie 1.1) · fw 1.1.2.64</dd>
+        <dt>阵列</dt><dd>cols=8 · rows=6 · core=4×8（32 核）</dd>
+        <dt>频率 / 算力</dt><dd>40 / 1800 MHz · 最高 58 TOPS</dd>
+        <dt>任务队列</dt><dd>npu_task_max = 16</dd>
+        <dt>驱动实测</dt><dd>DevHeap 64MiB 分配 ✅ · hwCtx 创建 ✅ · 设备查询 ✅</dd>
+      </dl>
+    </div>
+    <div class="panel" style="padding:16px">
+      <p style="margin:0 0 10px"><span class="badge b-bad">计算路径阻塞</span></p>
+      <dl class="kv">
+        <dt>GEMM 内核</dt><dd>缺少 <code>kernel.pdi</code> + <code>insts.bin</code></dd>
+        <dt>尝试结果</dt><dd><code>--npu-hetero</code> → “failed to load PDI or insts binary”</dd>
+        <dt>工具链</dt><dd>本机无 MLIR-AIE / IRON / Peano（<code>import aie</code> 失败，无 <code>aiecc</code>）</dd>
+        <dt>源码</dt><dd>AIE2p 内核源码 + <code>compile_q2_gemm.py</code>/<code>compile_q2_gemv.py</code> 已具备</dd>
+      </dl>
+      <p class="note" style="margin-block-start:12px">启用 NPU 翻译需要：① 用 MLIR-AIE/Peano 编出 PDI/insts；② 以 <code>--npu-prefill &lt;pdi&gt; &lt;insts&gt;</code> 启动；② 或提供别处已编好的二进制。硬件 58 TOPS 已在，只差内核二进制。</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2><span class="dot"></span>方法与环境</h2>
+  <div class="panel" style="padding:16px">
+  <dl class="kv" style="font-size:13px">
+    <dt>语料</dt><dd>benchmarks/corpus.json，12 条中英互译（短句 / 中段 / 长段 / 技术 / Markdown+代码占位 / UI 字符串）</dd>
+    <dt>客户端</dt><dd>benchmarks/stress.py：流式 SSE，统计 TTFT / 延迟分位 / 解码 tok/s / 聚合吞吐 / 错误率</dd>
+    <dt>编排</dt><dd>benchmarks/sweep.py：起服务→等 /health→逐并发压测→存 JSON</dd>
+    <dt>参数</dt><dd>max_tokens=128；每级别预热 2；并发扫描 15s、极限 30s；模型加载约 1s（mmap+Q2_0C 重打包）</dd>
+    <dt>引擎</dt><dd>专用引擎 commit 工作区构建（今日重编，M3 测试全通过）；llama-server v5 (1e411d8) Vulkan/CPU</dd>
+    <dt>系统</dt><dd>Arch Linux · 内核 7.3.6-zen1 · 23GiB RAM · 20 线程</dd>
+  </dl>
+  </div>
+</section>
+
+<footer>生成于 2026-12-01 · 所有数据为本机实测，单机负载受温度/睿频与共享 GPU 影响存在波动。</footer>
+</div>
+</body>
+</html>

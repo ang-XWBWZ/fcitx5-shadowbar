@@ -320,6 +320,29 @@ void HunyuanDenseModel::releaseMmap() {
     }
 }
 
+void HunyuanDenseModel::unload() {
+    layers_.clear();
+    lm_head_ = RepackedQ6_KMatrix{};
+    tok_embd_ = nullptr;
+    output_norm_ = nullptr;
+    vocab_size_ = 0;
+    npu_engine_.reset();
+    pool_.reset();
+    rope_inv_freq_.clear();
+    rope_cos_.clear();
+    rope_sin_.clear();
+    hidden_.clear();
+    q_.clear();
+    k_.clear();
+    v_.clear();
+    attn_out_.clear();
+    proj_out_.clear();
+    gate_buf_.clear();
+    ff_buf_.clear();
+    summary_ = GgufFileSummary{};
+    releaseMmap();
+}
+
 bool HunyuanDenseModel::loadFromGguf(const std::string &path,
                                      size_t num_threads,
                                      std::string *error) {

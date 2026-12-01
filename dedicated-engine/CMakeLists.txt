@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(shadowbar_op_core STATIC
     src/bpe_tokenizer.cpp
+    src/config.cpp
+    src/translation_cache.cpp
     src/cpu_caps.cpp
     src/q2_0c.cpp
     src/q6_k.cpp

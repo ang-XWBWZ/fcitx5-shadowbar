@@ -17,6 +17,12 @@ struct CpuCapabilities {
 };
 
 /// Probes runtime CPU ISA support (safe fallback to all-false on non-x86_64 hosts).
+/// Explicit override of the CPU kernel path (auto = runtime detect).
+enum class IsaLevel { Auto, Vnni, Bw, Scalar };
+
+void setIsaLevel(IsaLevel level);
+IsaLevel isaLevel();
+
 CpuCapabilities detectCpuCapabilities();
 
 /// Formats detected capabilities as a concise single-line summary string.

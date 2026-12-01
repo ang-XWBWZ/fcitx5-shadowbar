@@ -2,6 +2,7 @@
 
 #include "hy_engine/bpe_tokenizer.hpp"
 #include "hy_engine/hunyuan_dense.hpp"
+#include "hy_engine/translation_cache.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -13,9 +14,12 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace shadowbar::hy_engine {
+
+struct TranslationInFlight;
 
 struct SamplingParams {
     float temperature = 0.7f;
@@ -69,6 +73,11 @@ public:
         ForwardProfile profile;
     };
 
+    void setCacheConfig(bool enabled, long ttl_sec, size_t max_entries, bool persist, const std::string &dir);
+    void setIdleResidentSec(long sec);
+    TranslationCacheStats cacheStats() const;
+    void clearCache();
+
     /// Thread-safe concurrent generation; concurrent calls coalesce automatically
     /// inside the continuous-batching scheduler up to `maxSlots()` parallel sequences.
     bool generateChat(const std::vector<std::pair<std::string, std::string>> &messages,
@@ -92,12 +101,25 @@ private:
     void startScheduler();
     void stopScheduler();
     void schedulerLoop();
+    void idleLoop();
+    void ensureModelLoadedLocked(std::string *error);
 
     HunyuanDenseModel model_;
     GgufBpeTokenizer tokenizer_;
     size_t max_ctx_ = 2048;
     size_t max_slots_ = 0;
     std::vector<SequenceSlot> slots_;
+
+    TranslationCache cache_;
+    long idle_sec_ = 0;
+    std::string model_path_;
+    size_t load_threads_ = 10;
+    std::atomic<bool> model_loaded_{false};
+    std::atomic<bool> stop_idle_{false};
+    std::thread idle_thread_;
+    std::atomic<long long> last_activity_ms_{0};
+    std::mutex flight_mu_;
+    std::unordered_map<std::string, std::shared_ptr<TranslationInFlight>> flights_;
 
     mutable std::mutex queue_mu_;
     std::condition_variable queue_cv_;
@@ -107,7 +129,9 @@ private:
     std::atomic<size_t> active_slots_count_{0};
 };
 
-/// Multi-threaded loopback HTTP/1.1 server exposing `/health`, `/slots`, and concurrent `/v1/chat/completions`.
-int runHttpServer(StandaloneTranslatorRuntime &runtime, int port);
+/// Multi-threaded HTTP/1.1 server exposing `/health`, `/slots`, and concurrent `/v1/chat/completions`.
+/// `host` selects the bind address; pass "0.0.0.0" to listen on all interfaces (default loopback).
+int runHttpServer(StandaloneTranslatorRuntime &runtime, int port,
+                  const std::string &host = "127.0.0.1");
 
 } // namespace shadowbar::hy_engine

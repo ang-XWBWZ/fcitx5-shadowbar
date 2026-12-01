@@ -1,0 +1,74 @@
+[
+  {
+    "id": "s_zh_en_1",
+    "lang": "zh->en",
+    "kind": "short",
+    "prompt": "将以下文本翻译为英文：\n你好，请帮我检查这个配置文件的语法是否正确。"
+  },
+  {
+    "id": "s_en_zh_1",
+    "lang": "en->zh",
+    "kind": "short",
+    "prompt": "Translate the following text into Chinese:\nThe meeting has been postponed to next Tuesday at 3 p.m."
+  },
+  {
+    "id": "s_zh_en_2",
+    "lang": "zh->en",
+    "kind": "short",
+    "prompt": "将以下文本翻译为英文：\n这个功能默认关闭，需要手动在设置里打开。"
+  },
+  {
+    "id": "m_zh_en_1",
+    "lang": "zh->en",
+    "kind": "medium",
+    "prompt": "将以下文本翻译为英文：\n本机专用推理引擎通过按通道提升量化比例，把每个输出行的缩放因子提到内层循环之外，从而在保持精度的同时显著减少乘加运算。它还会缓存翻译提示的公共前缀，避免在多段文本翻译时重复计算相同上下文。"
+  },
+  {
+    "id": "m_en_zh_1",
+    "lang": "en->zh",
+    "kind": "medium",
+    "prompt": "Translate the following text into Chinese:\nLocal inference engines can avoid repeated prompt prefix evaluation by pinning static system instructions in KV memory across incremental translation segments. This dramatically lowers time-to-first-token for short follow-up requests."
+  },
+  {
+    "id": "m_zh_en_2",
+    "lang": "zh->en",
+    "kind": "medium",
+    "prompt": "将以下文本翻译为英文：\n用户可以在设置页面里切换通用引擎和专用引擎。专用引擎默认不参与打包，也不会影响原有的本地大模型回退逻辑。如果专用引擎加载失败，系统会自动回退到通用引擎，保证翻译不中断。"
+  },
+  {
+    "id": "l_en_zh_1",
+    "lang": "en->zh",
+    "kind": "long",
+    "prompt": "Translate the following text into Chinese:\nModern input methods must balance latency, accuracy, and resource usage. When a user types continuously, every keystroke updates the candidate window, and any background translation must never steal focus or overwrite text the user is still editing. A well-designed system therefore isolates each input context, tags requests with a unique session identifier, and cancels stale in-flight jobs as soon as the context loses focus. This prevents one window's typing from corrupting another window's translation and keeps the interface responsive even under heavy concurrent load."
+  },
+  {
+    "id": "l_zh_en_1",
+    "lang": "zh->en",
+    "kind": "long",
+    "prompt": "将以下文本翻译为英文：\n量化推理的核心挑战在于如何在极低的位宽下维持数值稳定性。二比特权重只保留四个可能的取值，因此每一组权重共享的缩放因子必须精确地还原到原始浮点范围。加载阶段重新排列权重可以避免运行时的解包开销，并让 SIMD 指令一次处理更多的通道。与此同时，激活值也需要按固定粒度做对称量化，并把偏移项提前计算成常数，这样内层循环里只剩下整数点积和累加，从而充分利用处理器的向量整数单元。"
+  },
+  {
+    "id": "md_en_zh_1",
+    "lang": "en->zh",
+    "kind": "markdown",
+    "prompt": "Translate the following Markdown into Chinese while preserving code and placeholders:\n## Deployment\nRun @@SB0@@ before deploying:\n```bash\nsystemctl restart shadowbar\n```\nThen open the [settings page](https://example.com/settings) and enable **local engine**."
+  },
+  {
+    "id": "md_zh_en_1",
+    "lang": "zh->en",
+    "kind": "markdown",
+    "prompt": "将以下 Markdown 翻译为英文，保留代码与占位符：\n### 快速开始\n1. 安装依赖：`sudo apt install libfcitx5core-dev`\n2. 编译并安装：\n```sh\ncmake -S . -B build && cmake --build build -j\n```\n更多说明见 [文档](https://example.com/docs)。"
+  },
+  {
+    "id": "t_zh_en_1",
+    "lang": "zh->en",
+    "kind": "technical",
+    "prompt": "将以下技术说明翻译为英文：\n注意力机制采用四比一的分组查询结构，即每四个查询头共享一组键值头，从而在几乎不损失质量的前提下把 KV 缓存缩小到四分之一。位置编码使用旋转位置嵌入，基准频率设置为一千一百多万，以支持较长的上下文窗口。"
+  },
+  {
+    "id": "u_en_zh_1",
+    "lang": "en->zh",
+    "kind": "ui",
+    "prompt": "Translate the following UI strings into Chinese, one per line:\nDownload engine\nEngine not found\nEnable local translation\nWaking up local model…\nLow disk space: need 600 MB"
+  }
+]

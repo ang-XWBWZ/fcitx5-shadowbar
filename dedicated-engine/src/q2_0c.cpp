@@ -293,102 +293,111 @@ namespace {
     (defined(__x86_64__) || defined(_M_X64))
 
 __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vnni")))
-inline int32_t tileDotAvx512Vnni(const uint8_t *tile_ptr,
-                                 const __m512i &x0,
-                                 const __m512i &x1,
-                                 const __m512i &x2,
-                                 const __m512i &x3,
-                                 const __m512i &mask_03) {
-    const __m512i raw = _mm512_load_si512(tile_ptr);
-    const __m512i q0 = _mm512_and_si512(raw, mask_03);
-    const __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw, 2), mask_03);
-    const __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_03);
-    const __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw, 6), mask_03);
-    __m512i acc = _mm512_setzero_si512();
-    acc = _mm512_dpbusd_epi32(acc, q0, x0);
-    acc = _mm512_dpbusd_epi32(acc, q1, x1);
-    acc = _mm512_dpbusd_epi32(acc, q2, x2);
-    acc = _mm512_dpbusd_epi32(acc, q3, x3);
-    return _mm512_reduce_add_epi32(acc);
+inline __m512i dpbusdQ2Vnni(__m512i acc, __m512i u, __m512i x) {
+    return _mm512_dpbusd_epi32(acc, u, x);
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
-void gemvRangeAvx512Vnni(const RepackedQ2_0CMatrix &w,
-                         const QuantizedActivation &act,
-                         float *out,
-                         size_t row_begin,
-                         size_t row_end) {
-    const size_t n_tiles = w.n_cols / 256;
-    const size_t r_bytes = w.rowBytes();
-    const float bias_x = act.neg3_weighted_sum;
-    const __m512i mask_03 = _mm512_set1_epi8(0x03);
-
-    size_t r = row_begin;
-    for (; r + 4 <= row_end; r += 4) {
-        const uint8_t *w0 = w.packed_qs.data() + (r + 0) * r_bytes;
-        const uint8_t *w1 = w.packed_qs.data() + (r + 1) * r_bytes;
-        const uint8_t *w2 = w.packed_qs.data() + (r + 2) * r_bytes;
-        const uint8_t *w3 = w.packed_qs.data() + (r + 3) * r_bytes;
-
-        float pos0 = 0.0f;
-        float pos1 = 0.0f;
-        float pos2 = 0.0f;
-        float pos3 = 0.0f;
-
-        for (size_t t = 0; t < n_tiles; ++t) {
-            if (r + 8 < row_end) {
-                _mm_prefetch(reinterpret_cast<const char *>(
-                                 w.packed_qs.data() + (r + 8) * r_bytes + t * 64),
-                             _MM_HINT_T0);
-            }
-            const int8_t *xt = act.q.data() + t * 256;
-            const __m512i x0 = _mm512_load_si512(xt + 0);
-            const __m512i x1 = _mm512_load_si512(xt + 64);
-            const __m512i x2 = _mm512_load_si512(xt + 128);
-            const __m512i x3 = _mm512_load_si512(xt + 192);
-
-            const float dx = act.group_scales.data()[t];
-            pos0 += static_cast<float>(
-                        tileDotAvx512Vnni(w0 + t * 64, x0, x1, x2, x3, mask_03)) *
-                    dx;
-            pos1 += static_cast<float>(
-                        tileDotAvx512Vnni(w1 + t * 64, x0, x1, x2, x3, mask_03)) *
-                    dx;
-            pos2 += static_cast<float>(
-                        tileDotAvx512Vnni(w2 + t * 64, x0, x1, x2, x3, mask_03)) *
-                    dx;
-            pos3 += static_cast<float>(
-                        tileDotAvx512Vnni(w3 + t * 64, x0, x1, x2, x3, mask_03)) *
-                    dx;
-        }
-
-        out[r + 0] = w.row_scales.data()[r + 0] * (2.0f * pos0 + bias_x);
-        out[r + 1] = w.row_scales.data()[r + 1] * (2.0f * pos1 + bias_x);
-        out[r + 2] = w.row_scales.data()[r + 2] * (2.0f * pos2 + bias_x);
-        out[r + 3] = w.row_scales.data()[r + 3] * (2.0f * pos3 + bias_x);
-    }
-
-    for (; r < row_end; ++r) {
-        const uint8_t *rw = w.packed_qs.data() + r * r_bytes;
-        float pos = 0.0f;
-        for (size_t t = 0; t < n_tiles; ++t) {
-            if (r + 8 < row_end) {
-                _mm_prefetch(reinterpret_cast<const char *>(
-                                 w.packed_qs.data() + (r + 8) * r_bytes + t * 64),
-                             _MM_HINT_T0);
-            }
-            const int8_t *xt = act.q.data() + t * 256;
-            const __m512i x0 = _mm512_load_si512(xt + 0);
-            const __m512i x1 = _mm512_load_si512(xt + 64);
-            const __m512i x2 = _mm512_load_si512(xt + 128);
-            const __m512i x3 = _mm512_load_si512(xt + 192);
-            pos += static_cast<float>(
-                       tileDotAvx512Vnni(rw + t * 64, x0, x1, x2, x3, mask_03)) *
-                   act.group_scales.data()[t];
-        }
-        out[r] = w.row_scales.data()[r] * (2.0f * pos + bias_x);
-    }
+__attribute__((always_inline, target("avx512f,avx512bw,avx512vl")))
+inline __m512i dpbusdQ2Bw(__m512i acc, __m512i u, __m512i x) {
+    // Q2_0C weights are 0..3 and activations [-127, 127], so pairwise products fit in int16_t (<= 762).
+    const __m512i prod16 = _mm512_maddubs_epi16(u, x);
+    const __m512i sum32 = _mm512_madd_epi16(prod16, _mm512_set1_epi16(1));
+    return _mm512_add_epi32(acc, sum32);
 }
+
+#define SHADOWBAR_DEFINE_Q2_GEMV_AVX512(SUFFIX, TARGET_STR, DPBUSD_FN)                         \
+__attribute__((always_inline, target(TARGET_STR)))                                             \
+inline int32_t tileDot##SUFFIX(const uint8_t *tile_ptr,                                        \
+                               const __m512i &x0,                                              \
+                               const __m512i &x1,                                              \
+                               const __m512i &x2,                                              \
+                               const __m512i &x3,                                              \
+                               const __m512i &mask_03) {                                       \
+    const __m512i raw = _mm512_load_si512(tile_ptr);                                           \
+    const __m512i q0 = _mm512_and_si512(raw, mask_03);                                         \
+    const __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw, 2), mask_03);                   \
+    const __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_03);                   \
+    const __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw, 6), mask_03);                   \
+    __m512i acc = _mm512_setzero_si512();                                                      \
+    acc = DPBUSD_FN(acc, q0, x0);                                                              \
+    acc = DPBUSD_FN(acc, q1, x1);                                                              \
+    acc = DPBUSD_FN(acc, q2, x2);                                                              \
+    acc = DPBUSD_FN(acc, q3, x3);                                                              \
+    return _mm512_reduce_add_epi32(acc);                                                       \
+}                                                                                              \
+                                                                                               \
+__attribute__((target(TARGET_STR)))                                                            \
+void gemvRange##SUFFIX(const RepackedQ2_0CMatrix &w,                                           \
+                       const QuantizedActivation &act,                                         \
+                       float *out,                                                             \
+                       size_t row_begin,                                                       \
+                       size_t row_end) {                                                       \
+    const size_t n_tiles = w.n_cols / 256;                                                     \
+    const size_t r_bytes = w.rowBytes();                                                       \
+    const float bias_x = act.neg3_weighted_sum;                                                \
+    const __m512i mask_03 = _mm512_set1_epi8(0x03);                                            \
+                                                                                               \
+    size_t r = row_begin;                                                                      \
+    for (; r + 4 <= row_end; r += 4) {                                                         \
+        const uint8_t *w0 = w.packed_qs.data() + (r + 0) * r_bytes;                            \
+        const uint8_t *w1 = w.packed_qs.data() + (r + 1) * r_bytes;                            \
+        const uint8_t *w2 = w.packed_qs.data() + (r + 2) * r_bytes;                            \
+        const uint8_t *w3 = w.packed_qs.data() + (r + 3) * r_bytes;                            \
+                                                                                               \
+        float pos0 = 0.0f;                                                                     \
+        float pos1 = 0.0f;                                                                     \
+        float pos2 = 0.0f;                                                                     \
+        float pos3 = 0.0f;                                                                     \
+                                                                                               \
+        for (size_t t = 0; t < n_tiles; ++t) {                                                 \
+            if (r + 8 < row_end) {                                                             \
+                _mm_prefetch(reinterpret_cast<const char *>(                                   \
+                                 w.packed_qs.data() + (r + 8) * r_bytes + t * 64),             \
+                             _MM_HINT_T0);                                                     \
+            }                                                                                  \
+            const int8_t *xt = act.q.data() + t * 256;                                         \
+            const __m512i x0 = _mm512_load_si512(xt + 0);                                      \
+            const __m512i x1 = _mm512_load_si512(xt + 64);                                     \
+            const __m512i x2 = _mm512_load_si512(xt + 128);                                    \
+            const __m512i x3 = _mm512_load_si512(xt + 192);                                    \
+                                                                                               \
+            const float dx = act.group_scales.data()[t];                                       \
+            pos0 += static_cast<float>(tileDot##SUFFIX(w0 + t * 64, x0, x1, x2, x3, mask_03)) * dx; \
+            pos1 += static_cast<float>(tileDot##SUFFIX(w1 + t * 64, x0, x1, x2, x3, mask_03)) * dx; \
+            pos2 += static_cast<float>(tileDot##SUFFIX(w2 + t * 64, x0, x1, x2, x3, mask_03)) * dx; \
+            pos3 += static_cast<float>(tileDot##SUFFIX(w3 + t * 64, x0, x1, x2, x3, mask_03)) * dx; \
+        }                                                                                      \
+                                                                                               \
+        out[r + 0] = w.row_scales.data()[r + 0] * (2.0f * pos0 + bias_x);                      \
+        out[r + 1] = w.row_scales.data()[r + 1] * (2.0f * pos1 + bias_x);                      \
+        out[r + 2] = w.row_scales.data()[r + 2] * (2.0f * pos2 + bias_x);                      \
+        out[r + 3] = w.row_scales.data()[r + 3] * (2.0f * pos3 + bias_x);                      \
+    }                                                                                          \
+                                                                                               \
+    for (; r < row_end; ++r) {                                                                 \
+        const uint8_t *rw = w.packed_qs.data() + r * r_bytes;                                  \
+        float pos = 0.0f;                                                                      \
+        for (size_t t = 0; t < n_tiles; ++t) {                                                 \
+            if (r + 8 < row_end) {                                                             \
+                _mm_prefetch(reinterpret_cast<const char *>(                                   \
+                                 w.packed_qs.data() + (r + 8) * r_bytes + t * 64),             \
+                             _MM_HINT_T0);                                                     \
+            }                                                                                  \
+            const int8_t *xt = act.q.data() + t * 256;                                         \
+            const __m512i x0 = _mm512_load_si512(xt + 0);                                      \
+            const __m512i x1 = _mm512_load_si512(xt + 64);                                     \
+            const __m512i x2 = _mm512_load_si512(xt + 128);                                    \
+            const __m512i x3 = _mm512_load_si512(xt + 192);                                    \
+            pos += static_cast<float>(tileDot##SUFFIX(rw + t * 64, x0, x1, x2, x3, mask_03)) * \
+                   act.group_scales.data()[t];                                                 \
+        }                                                                                      \
+        out[r] = w.row_scales.data()[r] * (2.0f * pos + bias_x);                               \
+    }                                                                                          \
+}
+
+SHADOWBAR_DEFINE_Q2_GEMV_AVX512(Avx512Vnni, "avx512f,avx512bw,avx512vl,avx512vnni", dpbusdQ2Vnni)
+SHADOWBAR_DEFINE_Q2_GEMV_AVX512(Avx512Bw, "avx512f,avx512bw,avx512vl", dpbusdQ2Bw)
+#undef SHADOWBAR_DEFINE_Q2_GEMV_AVX512
 #endif
 
 void gemvRangeScalar(const RepackedQ2_0CMatrix &w,
@@ -420,11 +429,23 @@ void gemvRangeScalar(const RepackedQ2_0CMatrix &w,
 }
 
 bool hasAvx512Vnni() {
-    static const bool ok = []() {
+    static const bool hw = []() {
         const CpuCapabilities c = detectCpuCapabilities();
         return c.avx512f && c.avx512bw && c.avx512vl && c.avx512vnni;
     }();
-    return ok;
+    const IsaLevel l = isaLevel();
+    if (l == IsaLevel::Scalar || l == IsaLevel::Bw) return false;
+    return hw;
+}
+
+bool hasAvx512Bw() {
+    static const bool hw = []() {
+        const CpuCapabilities c = detectCpuCapabilities();
+        return c.avx512f && c.avx512bw && c.avx512vl;
+    }();
+    const IsaLevel l = isaLevel();
+    if (l == IsaLevel::Scalar || l == IsaLevel::Vnni) return false;
+    return hw;
 }
 
 } // namespace
@@ -439,6 +460,10 @@ void gemvQ2_0CRepacked(const RepackedQ2_0CMatrix &w,
     (defined(__x86_64__) || defined(_M_X64))
         if (hasAvx512Vnni()) {
             gemvRangeAvx512Vnni(w, act, out, begin, end);
+            return;
+        }
+        if (hasAvx512Bw()) {
+            gemvRangeAvx512Bw(w, act, out, begin, end);
             return;
         }
 #endif
@@ -457,7 +482,7 @@ namespace {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
 
-__attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vnni")))
+__attribute__((always_inline, target("avx512f,avx512bw,avx512vl")))
 inline __m128i hsum4Epi32(__m512i a0, __m512i a1, __m512i a2, __m512i a3) {
     const __m256i b0 = _mm256_add_epi32(_mm512_castsi512_si256(a0),
                                         _mm512_extracti64x4_epi64(a0, 1));
@@ -495,7 +520,7 @@ float computeBiasRange(const QuantizedActivation &act,
     return bias;
 }
 
-__attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vnni")))
+__attribute__((always_inline, target("avx512f,avx512bw,avx512vl")))
 inline __m512i extractQ2Quadrant(__m512i raw, int q, __m512i mask_03) {
     if (q == 0) return _mm512_and_si512(raw, mask_03);
     if (q == 1) return _mm512_and_si512(_mm512_srli_epi16(raw, 2), mask_03);
@@ -503,177 +528,180 @@ inline __m512i extractQ2Quadrant(__m512i raw, int q, __m512i mask_03) {
     return _mm512_and_si512(_mm512_srli_epi16(raw, 6), mask_03);
 }
 
-__attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vnni")))
-inline int32_t dotRawQ2RowAvx512(__m512i raw,
-                                 __m512i x0,
-                                 __m512i x1,
-                                 __m512i x2,
-                                 __m512i x3,
-                                 __m512i mask_03) {
-    __m512i acc = _mm512_dpbusd_epi32(
-        _mm512_setzero_si512(), extractQ2Quadrant(raw, 0, mask_03), x0);
-    acc = _mm512_dpbusd_epi32(acc, extractQ2Quadrant(raw, 1, mask_03), x1);
-    acc = _mm512_dpbusd_epi32(acc, extractQ2Quadrant(raw, 2, mask_03), x2);
-    acc = _mm512_dpbusd_epi32(acc, extractQ2Quadrant(raw, 3, mask_03), x3);
-    return _mm512_reduce_add_epi32(acc);
+#define SHADOWBAR_DEFINE_Q2_GEMM_AVX512(SUFFIX, TARGET_STR, DPBUSD_FN)                         \
+__attribute__((always_inline, target(TARGET_STR)))                                             \
+inline int32_t dotRawQ2Row##SUFFIX(__m512i raw,                                                \
+                                   __m512i x0,                                                 \
+                                   __m512i x1,                                                 \
+                                   __m512i x2,                                                 \
+                                   __m512i x3,                                                 \
+                                   __m512i mask_03) {                                          \
+    __m512i acc = DPBUSD_FN(_mm512_setzero_si512(), extractQ2Quadrant(raw, 0, mask_03), x0);   \
+    acc = DPBUSD_FN(acc, extractQ2Quadrant(raw, 1, mask_03), x1);                              \
+    acc = DPBUSD_FN(acc, extractQ2Quadrant(raw, 2, mask_03), x2);                              \
+    acc = DPBUSD_FN(acc, extractQ2Quadrant(raw, 3, mask_03), x3);                              \
+    return _mm512_reduce_add_epi32(acc);                                                       \
+}                                                                                              \
+                                                                                               \
+__attribute__((target(TARGET_STR)))                                                            \
+void gemmBatchPanelRange##SUFFIX(const RepackedQ2_0CMatrix &w,                                 \
+                                 const int8_t *panel_q,                                        \
+                                 const float *panel_scales,                                    \
+                                 const float *chunk_bias,                                      \
+                                 size_t tb,                                                    \
+                                 size_t b_cnt,                                                 \
+                                 float *out,                                                   \
+                                 size_t out_stride,                                            \
+                                 size_t row_begin,                                             \
+                                 size_t row_end,                                               \
+                                 size_t t_begin,                                               \
+                                 size_t t_end) {                                               \
+    constexpr size_t kMaxB = 32;                                                               \
+    const size_t r_bytes = w.rowBytes();                                                       \
+    const size_t t_count = t_end - t_begin;                                                    \
+    const __m512i mask_03 = _mm512_set1_epi8(0x03);                                            \
+                                                                                               \
+    size_t r = row_begin;                                                                      \
+    for (; r + 4 <= row_end; r += 4) {                                                         \
+        const uint8_t *rw0 = w.packed_qs.data() + (r + 0) * r_bytes;                           \
+        const uint8_t *rw1 = w.packed_qs.data() + (r + 1) * r_bytes;                           \
+        const uint8_t *rw2 = w.packed_qs.data() + (r + 2) * r_bytes;                           \
+        const uint8_t *rw3 = w.packed_qs.data() + (r + 3) * r_bytes;                           \
+        const float dw0 = w.row_scales.data()[r + 0];                                          \
+        const float dw1 = w.row_scales.data()[r + 1];                                          \
+        const float dw2 = w.row_scales.data()[r + 2];                                          \
+        const float dw3 = w.row_scales.data()[r + 3];                                          \
+        alignas(64) float pos0[kMaxB] = {};                                                    \
+        alignas(64) float pos1[kMaxB] = {};                                                    \
+        alignas(64) float pos2[kMaxB] = {};                                                    \
+        alignas(64) float pos3[kMaxB] = {};                                                    \
+                                                                                               \
+        for (size_t tr = 0; tr < t_count; ++tr) {                                              \
+            const size_t t = t_begin + tr;                                                     \
+            const __m512i raw0 = _mm512_load_si512(rw0 + t * 64);                              \
+            const __m512i raw1 = _mm512_load_si512(rw1 + t * 64);                              \
+            const __m512i raw2 = _mm512_load_si512(rw2 + t * 64);                              \
+            const __m512i raw3 = _mm512_load_si512(rw3 + t * 64);                              \
+            const int8_t *xt_tile = panel_q + tr * (b_cnt * 256);                              \
+            const float *dx_tile = panel_scales + tr * b_cnt;                                  \
+                                                                                               \
+            size_t k = 0;                                                                      \
+            for (; k + 4 <= b_cnt; k += 4) {                                                   \
+                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(),            \
+                        a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();            \
+                __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(),            \
+                        a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();            \
+                __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(),            \
+                        a22 = _mm512_setzero_si512(), a23 = _mm512_setzero_si512();            \
+                __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(),            \
+                        a32 = _mm512_setzero_si512(), a33 = _mm512_setzero_si512();            \
+                                                                                               \
+                const int8_t *xt0 = xt_tile + (k + 0) * 256;                                   \
+                const int8_t *xt1 = xt_tile + (k + 1) * 256;                                   \
+                const int8_t *xt2 = xt_tile + (k + 2) * 256;                                   \
+                const int8_t *xt3 = xt_tile + (k + 3) * 256;                                   \
+                                                                                               \
+                for (int q = 0; q < 4; ++q) {                                                  \
+                    const size_t qoff = static_cast<size_t>(q) * 64;                           \
+                    const __m512i x0 = _mm512_load_si512(xt0 + qoff);                          \
+                    const __m512i x1 = _mm512_load_si512(xt1 + qoff);                          \
+                    const __m512i x2 = _mm512_load_si512(xt2 + qoff);                          \
+                    const __m512i x3 = _mm512_load_si512(xt3 + qoff);                          \
+                                                                                               \
+                    const __m512i w0 = extractQ2Quadrant(raw0, q, mask_03);                    \
+                    a00 = DPBUSD_FN(a00, w0, x0);                                              \
+                    a01 = DPBUSD_FN(a01, w0, x1);                                              \
+                    a02 = DPBUSD_FN(a02, w0, x2);                                              \
+                    a03 = DPBUSD_FN(a03, w0, x3);                                              \
+                                                                                               \
+                    const __m512i w1 = extractQ2Quadrant(raw1, q, mask_03);                    \
+                    a10 = DPBUSD_FN(a10, w1, x0);                                              \
+                    a11 = DPBUSD_FN(a11, w1, x1);                                              \
+                    a12 = DPBUSD_FN(a12, w1, x2);                                              \
+                    a13 = DPBUSD_FN(a13, w1, x3);                                              \
+                                                                                               \
+                    const __m512i w2 = extractQ2Quadrant(raw2, q, mask_03);                    \
+                    a20 = DPBUSD_FN(a20, w2, x0);                                              \
+                    a21 = DPBUSD_FN(a21, w2, x1);                                              \
+                    a22 = DPBUSD_FN(a22, w2, x2);                                              \
+                    a23 = DPBUSD_FN(a23, w2, x3);                                              \
+                                                                                               \
+                    const __m512i w3 = extractQ2Quadrant(raw3, q, mask_03);                    \
+                    a30 = DPBUSD_FN(a30, w3, x0);                                              \
+                    a31 = DPBUSD_FN(a31, w3, x1);                                              \
+                    a32 = DPBUSD_FN(a32, w3, x2);                                              \
+                    a33 = DPBUSD_FN(a33, w3, x3);                                              \
+                }                                                                              \
+                                                                                               \
+                const __m128 dx4 = _mm_loadu_ps(dx_tile + k);                                  \
+                _mm_store_ps(pos0 + k,                                                         \
+                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a00, a01, a02, a03)), dx4), \
+                                        _mm_load_ps(pos0 + k)));                               \
+                _mm_store_ps(pos1 + k,                                                         \
+                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a10, a11, a12, a13)), dx4), \
+                                        _mm_load_ps(pos1 + k)));                               \
+                _mm_store_ps(pos2 + k,                                                         \
+                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a20, a21, a22, a23)), dx4), \
+                                        _mm_load_ps(pos2 + k)));                               \
+                _mm_store_ps(pos3 + k,                                                         \
+                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a30, a31, a32, a33)), dx4), \
+                                        _mm_load_ps(pos3 + k)));                               \
+            }                                                                                  \
+            for (; k < b_cnt; ++k) {                                                           \
+                const int8_t *xt = xt_tile + k * 256;                                          \
+                const __m512i x0 = _mm512_load_si512(xt + 0);                                  \
+                const __m512i x1 = _mm512_load_si512(xt + 64);                                 \
+                const __m512i x2 = _mm512_load_si512(xt + 128);                                \
+                const __m512i x3 = _mm512_load_si512(xt + 192);                                \
+                const float dx = dx_tile[k];                                                   \
+                pos0[k] += static_cast<float>(dotRawQ2Row##SUFFIX(raw0, x0, x1, x2, x3, mask_03)) * dx; \
+                pos1[k] += static_cast<float>(dotRawQ2Row##SUFFIX(raw1, x0, x1, x2, x3, mask_03)) * dx; \
+                pos2[k] += static_cast<float>(dotRawQ2Row##SUFFIX(raw2, x0, x1, x2, x3, mask_03)) * dx; \
+                pos3[k] += static_cast<float>(dotRawQ2Row##SUFFIX(raw3, x0, x1, x2, x3, mask_03)) * dx; \
+            }                                                                                  \
+        }                                                                                      \
+                                                                                               \
+        for (size_t k = 0; k < b_cnt; ++k) {                                                   \
+            const float bias = chunk_bias[k];                                                  \
+            float *ok = out + (tb + k) * out_stride + r;                                       \
+            ok[0] = dw0 * (2.0f * pos0[k] + bias);                                             \
+            ok[1] = dw1 * (2.0f * pos1[k] + bias);                                             \
+            ok[2] = dw2 * (2.0f * pos2[k] + bias);                                             \
+            ok[3] = dw3 * (2.0f * pos3[k] + bias);                                             \
+        }                                                                                      \
+    }                                                                                          \
+                                                                                               \
+    for (; r < row_end; ++r) {                                                                 \
+        const uint8_t *rw = w.packed_qs.data() + r * r_bytes;                                  \
+        const float dw = w.row_scales.data()[r];                                               \
+        alignas(64) float pos_acc[kMaxB] = {};                                                 \
+        for (size_t tr = 0; tr < t_count; ++tr) {                                              \
+            const size_t t = t_begin + tr;                                                     \
+            const __m512i raw = _mm512_load_si512(rw + t * 64);                                \
+            const __m512i q0 = extractQ2Quadrant(raw, 0, mask_03);                             \
+            const __m512i q1 = extractQ2Quadrant(raw, 1, mask_03);                             \
+            const __m512i q2 = extractQ2Quadrant(raw, 2, mask_03);                             \
+            const __m512i q3 = extractQ2Quadrant(raw, 3, mask_03);                             \
+            const int8_t *xt_tile = panel_q + tr * (b_cnt * 256);                              \
+            const float *dx_tile = panel_scales + tr * b_cnt;                                  \
+            for (size_t k = 0; k < b_cnt; ++k) {                                               \
+                const int8_t *xt = xt_tile + k * 256;                                          \
+                __m512i acc = DPBUSD_FN(_mm512_setzero_si512(), q0, _mm512_load_si512(xt + 0));\
+                acc = DPBUSD_FN(acc, q1, _mm512_load_si512(xt + 64));                          \
+                acc = DPBUSD_FN(acc, q2, _mm512_load_si512(xt + 128));                         \
+                acc = DPBUSD_FN(acc, q3, _mm512_load_si512(xt + 192));                         \
+                pos_acc[k] += static_cast<float>(_mm512_reduce_add_epi32(acc)) * dx_tile[k];   \
+            }                                                                                  \
+        }                                                                                      \
+        for (size_t k = 0; k < b_cnt; ++k) {                                                   \
+            out[(tb + k) * out_stride + r] = dw * (2.0f * pos_acc[k] + chunk_bias[k]);         \
+        }                                                                                      \
+    }                                                                                          \
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni")))
-void gemmBatchPanelRangeAvx512Vnni(const RepackedQ2_0CMatrix &w,
-                                   const int8_t *panel_q,
-                                   const float *panel_scales,
-                                   const float *chunk_bias,
-                                   size_t tb,
-                                   size_t b_cnt,
-                                   float *out,
-                                   size_t out_stride,
-                                   size_t row_begin,
-                                   size_t row_end,
-                                   size_t t_begin,
-                                   size_t t_end) {
-    constexpr size_t kMaxB = 32;
-    const size_t r_bytes = w.rowBytes();
-    const size_t t_count = t_end - t_begin;
-    const __m512i mask_03 = _mm512_set1_epi8(0x03);
-
-    size_t r = row_begin;
-    for (; r + 4 <= row_end; r += 4) {
-        const uint8_t *rw0 = w.packed_qs.data() + (r + 0) * r_bytes;
-        const uint8_t *rw1 = w.packed_qs.data() + (r + 1) * r_bytes;
-        const uint8_t *rw2 = w.packed_qs.data() + (r + 2) * r_bytes;
-        const uint8_t *rw3 = w.packed_qs.data() + (r + 3) * r_bytes;
-        const float dw0 = w.row_scales.data()[r + 0];
-        const float dw1 = w.row_scales.data()[r + 1];
-        const float dw2 = w.row_scales.data()[r + 2];
-        const float dw3 = w.row_scales.data()[r + 3];
-        alignas(64) float pos0[kMaxB] = {};
-        alignas(64) float pos1[kMaxB] = {};
-        alignas(64) float pos2[kMaxB] = {};
-        alignas(64) float pos3[kMaxB] = {};
-
-        for (size_t tr = 0; tr < t_count; ++tr) {
-            const size_t t = t_begin + tr;
-            const __m512i raw0 = _mm512_load_si512(rw0 + t * 64);
-            const __m512i raw1 = _mm512_load_si512(rw1 + t * 64);
-            const __m512i raw2 = _mm512_load_si512(rw2 + t * 64);
-            const __m512i raw3 = _mm512_load_si512(rw3 + t * 64);
-            const int8_t *xt_tile = panel_q + tr * (b_cnt * 256);
-            const float *dx_tile = panel_scales + tr * b_cnt;
-
-            size_t k = 0;
-            for (; k + 4 <= b_cnt; k += 4) {
-                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(),
-                        a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
-                __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(),
-                        a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();
-                __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(),
-                        a22 = _mm512_setzero_si512(), a23 = _mm512_setzero_si512();
-                __m512i a30 = _mm512_setzero_si512(), a31 = _mm512_setzero_si512(),
-                        a32 = _mm512_setzero_si512(), a33 = _mm512_setzero_si512();
-
-                const int8_t *xt0 = xt_tile + (k + 0) * 256;
-                const int8_t *xt1 = xt_tile + (k + 1) * 256;
-                const int8_t *xt2 = xt_tile + (k + 2) * 256;
-                const int8_t *xt3 = xt_tile + (k + 3) * 256;
-
-                for (int q = 0; q < 4; ++q) {
-                    const size_t qoff = static_cast<size_t>(q) * 64;
-                    const __m512i x0 = _mm512_load_si512(xt0 + qoff);
-                    const __m512i x1 = _mm512_load_si512(xt1 + qoff);
-                    const __m512i x2 = _mm512_load_si512(xt2 + qoff);
-                    const __m512i x3 = _mm512_load_si512(xt3 + qoff);
-
-                    const __m512i w0 = extractQ2Quadrant(raw0, q, mask_03);
-                    a00 = _mm512_dpbusd_epi32(a00, w0, x0);
-                    a01 = _mm512_dpbusd_epi32(a01, w0, x1);
-                    a02 = _mm512_dpbusd_epi32(a02, w0, x2);
-                    a03 = _mm512_dpbusd_epi32(a03, w0, x3);
-
-                    const __m512i w1 = extractQ2Quadrant(raw1, q, mask_03);
-                    a10 = _mm512_dpbusd_epi32(a10, w1, x0);
-                    a11 = _mm512_dpbusd_epi32(a11, w1, x1);
-                    a12 = _mm512_dpbusd_epi32(a12, w1, x2);
-                    a13 = _mm512_dpbusd_epi32(a13, w1, x3);
-
-                    const __m512i w2 = extractQ2Quadrant(raw2, q, mask_03);
-                    a20 = _mm512_dpbusd_epi32(a20, w2, x0);
-                    a21 = _mm512_dpbusd_epi32(a21, w2, x1);
-                    a22 = _mm512_dpbusd_epi32(a22, w2, x2);
-                    a23 = _mm512_dpbusd_epi32(a23, w2, x3);
-
-                    const __m512i w3 = extractQ2Quadrant(raw3, q, mask_03);
-                    a30 = _mm512_dpbusd_epi32(a30, w3, x0);
-                    a31 = _mm512_dpbusd_epi32(a31, w3, x1);
-                    a32 = _mm512_dpbusd_epi32(a32, w3, x2);
-                    a33 = _mm512_dpbusd_epi32(a33, w3, x3);
-                }
-
-                const __m128 dx4 = _mm_loadu_ps(dx_tile + k);
-                _mm_store_ps(pos0 + k,
-                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a00, a01, a02, a03)), dx4),
-                                        _mm_load_ps(pos0 + k)));
-                _mm_store_ps(pos1 + k,
-                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a10, a11, a12, a13)), dx4),
-                                        _mm_load_ps(pos1 + k)));
-                _mm_store_ps(pos2 + k,
-                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a20, a21, a22, a23)), dx4),
-                                        _mm_load_ps(pos2 + k)));
-                _mm_store_ps(pos3 + k,
-                             _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hsum4Epi32(a30, a31, a32, a33)), dx4),
-                                        _mm_load_ps(pos3 + k)));
-            }
-            for (; k < b_cnt; ++k) {
-                const int8_t *xt = xt_tile + k * 256;
-                const __m512i x0 = _mm512_load_si512(xt + 0);
-                const __m512i x1 = _mm512_load_si512(xt + 64);
-                const __m512i x2 = _mm512_load_si512(xt + 128);
-                const __m512i x3 = _mm512_load_si512(xt + 192);
-                const float dx = dx_tile[k];
-                pos0[k] += static_cast<float>(dotRawQ2RowAvx512(raw0, x0, x1, x2, x3, mask_03)) * dx;
-                pos1[k] += static_cast<float>(dotRawQ2RowAvx512(raw1, x0, x1, x2, x3, mask_03)) * dx;
-                pos2[k] += static_cast<float>(dotRawQ2RowAvx512(raw2, x0, x1, x2, x3, mask_03)) * dx;
-                pos3[k] += static_cast<float>(dotRawQ2RowAvx512(raw3, x0, x1, x2, x3, mask_03)) * dx;
-            }
-        }
-
-        for (size_t k = 0; k < b_cnt; ++k) {
-            const float bias = chunk_bias[k];
-            float *ok = out + (tb + k) * out_stride + r;
-            ok[0] = dw0 * (2.0f * pos0[k] + bias);
-            ok[1] = dw1 * (2.0f * pos1[k] + bias);
-            ok[2] = dw2 * (2.0f * pos2[k] + bias);
-            ok[3] = dw3 * (2.0f * pos3[k] + bias);
-        }
-    }
-
-    for (; r < row_end; ++r) {
-        const uint8_t *rw = w.packed_qs.data() + r * r_bytes;
-        const float dw = w.row_scales.data()[r];
-        alignas(64) float pos_acc[kMaxB] = {};
-        for (size_t tr = 0; tr < t_count; ++tr) {
-            const size_t t = t_begin + tr;
-            const __m512i raw = _mm512_load_si512(rw + t * 64);
-            const __m512i q0 = extractQ2Quadrant(raw, 0, mask_03);
-            const __m512i q1 = extractQ2Quadrant(raw, 1, mask_03);
-            const __m512i q2 = extractQ2Quadrant(raw, 2, mask_03);
-            const __m512i q3 = extractQ2Quadrant(raw, 3, mask_03);
-            const int8_t *xt_tile = panel_q + tr * (b_cnt * 256);
-            const float *dx_tile = panel_scales + tr * b_cnt;
-            for (size_t k = 0; k < b_cnt; ++k) {
-                const int8_t *xt = xt_tile + k * 256;
-                __m512i acc = _mm512_dpbusd_epi32(
-                    _mm512_setzero_si512(), q0, _mm512_load_si512(xt + 0));
-                acc = _mm512_dpbusd_epi32(acc, q1, _mm512_load_si512(xt + 64));
-                acc = _mm512_dpbusd_epi32(acc, q2, _mm512_load_si512(xt + 128));
-                acc = _mm512_dpbusd_epi32(acc, q3, _mm512_load_si512(xt + 192));
-                pos_acc[k] += static_cast<float>(_mm512_reduce_add_epi32(acc)) * dx_tile[k];
-            }
-        }
-        for (size_t k = 0; k < b_cnt; ++k) {
-            out[(tb + k) * out_stride + r] = dw * (2.0f * pos_acc[k] + chunk_bias[k]);
-        }
-    }
-}
+SHADOWBAR_DEFINE_Q2_GEMM_AVX512(Avx512Vnni, "avx512f,avx512bw,avx512vl,avx512vnni", dpbusdQ2Vnni)
+SHADOWBAR_DEFINE_Q2_GEMM_AVX512(Avx512Bw, "avx512f,avx512bw,avx512vl", dpbusdQ2Bw)
+#undef SHADOWBAR_DEFINE_Q2_GEMM_AVX512
 
 #endif
 
@@ -758,7 +786,9 @@ void gemmQ2_0CRepackedRange(const RepackedQ2_0CMatrix &w,
 
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
-    if (hasAvx512Vnni()) {
+    const bool use_vnni = hasAvx512Vnni();
+    const bool use_bw = !use_vnni && hasAvx512Bw();
+    if (use_vnni || use_bw) {
         constexpr size_t kPanelB = 32;
         const size_t t_count = t_end - t_begin;
         // Pack tokens into an L1/L2-contiguous tile-major panel shared read-only across workers.
@@ -792,9 +822,15 @@ void gemmQ2_0CRepackedRange(const RepackedQ2_0CMatrix &w,
             const int8_t *pq = tls_panel_q.data();
             const float *ps = tls_panel_scales.data();
             auto run_panel = [&](size_t rel_begin, size_t rel_end) {
-                gemmBatchPanelRangeAvx512Vnni(
-                    w, pq, ps, chunk_bias, tb, b_cnt, out, out_stride,
-                    row_begin + rel_begin, row_begin + rel_end, t_begin, t_end);
+                if (use_vnni) {
+                    gemmBatchPanelRangeAvx512Vnni(
+                        w, pq, ps, chunk_bias, tb, b_cnt, out, out_stride,
+                        row_begin + rel_begin, row_begin + rel_end, t_begin, t_end);
+                } else {
+                    gemmBatchPanelRangeAvx512Bw(
+                        w, pq, ps, chunk_bias, tb, b_cnt, out, out_stride,
+                        row_begin + rel_begin, row_begin + rel_end, t_begin, t_end);
+                }
             };
             if (pool) {
                 pool->parallelFor(clamped_count, run_panel);
@@ -834,18 +870,15 @@ void fusedRmsNormQkvQ2_0C(const float *hidden_in,
 
     const size_t total_rows = wq.n_rows + wk.n_rows + wv.n_rows;
     auto run_range = [&](size_t begin, size_t end) {
-        const bool vnni =
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(_M_X64))
-            hasAvx512Vnni();
-#else
-            false;
-#endif
         auto dispatch = [&](const RepackedQ2_0CMatrix &mat, float *dst, size_t b, size_t e) {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
-            if (vnni) {
+            if (hasAvx512Vnni()) {
                 gemvRangeAvx512Vnni(mat, scratch_act, dst, b, e);
+                return;
+            }
+            if (hasAvx512Bw()) {
+                gemvRangeAvx512Bw(mat, scratch_act, dst, b, e);
                 return;
             }
 #endif
@@ -894,6 +927,9 @@ void fusedRmsNormSwigluMlpQ2_0C(const float *hidden_in,
         if (hasAvx512Vnni()) {
             gemvRangeAvx512Vnni(w_gate, scratch_act, gate_scratch, begin, end);
             gemvRangeAvx512Vnni(w_up, scratch_act, up_out, begin, end);
+        } else if (hasAvx512Bw()) {
+            gemvRangeAvx512Bw(w_gate, scratch_act, gate_scratch, begin, end);
+            gemvRangeAvx512Bw(w_up, scratch_act, up_out, begin, end);
         } else
 #endif
         {

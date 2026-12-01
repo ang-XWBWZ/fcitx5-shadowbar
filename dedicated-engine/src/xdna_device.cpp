@@ -23,10 +23,12 @@ namespace {
 
 constexpr uint64_t kDevHeapAlignBytes = 64ULL * 1024ULL * 1024ULL;
 
+#if SHADOWBAR_HAS_AMDXDNA_UAPI
 std::string errnoMsg(const std::string &op, int err_num) {
     return op + " failed (errno=" + std::to_string(err_num) +
            ": " + std::strerror(err_num) + ")";
 }
+#endif
 
 } // namespace
 

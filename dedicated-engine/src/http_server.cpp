@@ -16,6 +16,21 @@
 
 namespace shadowbar::hy_engine {
 
+struct TranslationInFlight {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+    std::string output;
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+};
+
+static long long nowMsHC() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 namespace {
 
 int32_t sampleNextTokenSpan(const float *logits,
@@ -139,6 +154,7 @@ void StandaloneTranslatorRuntime::startScheduler() {
 }
 
 void StandaloneTranslatorRuntime::stopScheduler() {
+    stop_idle_.store(true);
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         stop_scheduler_ = true;
@@ -153,6 +169,9 @@ void StandaloneTranslatorRuntime::stopScheduler() {
     queue_cv_.notify_all();
     if (scheduler_thread_.joinable()) {
         scheduler_thread_.join();
+    }
+    if (idle_thread_.joinable()) {
+        idle_thread_.join();
     }
 }
 
@@ -177,6 +196,10 @@ bool StandaloneTranslatorRuntime::load(const std::string &model_path,
     if (!model_.loadFromGguf(model_path, threads, error)) {
         return false;
     }
+    model_path_ = model_path;
+    load_threads_ = threads;
+    model_loaded_.store(true);
+    last_activity_ms_.store(nowMsHC());
     max_ctx_ = std::max<size_t>(256, max_ctx);
     const size_t n_slots = std::max<size_t>(1, max_slots);
     max_slots_ = n_slots;
@@ -185,6 +208,11 @@ bool StandaloneTranslatorRuntime::load(const std::string &model_path,
     // Pre-allocate slot 0 so single-request latency pays zero allocation overhead.
     slots_[0].kv = model_.createKvCache(max_ctx_);
     startScheduler();
+    stop_idle_.store(false);
+    if (idle_thread_.joinable()) {
+        idle_thread_.join();
+    }
+    idle_thread_ = std::thread(&StandaloneTranslatorRuntime::idleLoop, this);
     return true;
 }
 
@@ -439,6 +467,57 @@ void StandaloneTranslatorRuntime::schedulerLoop() {
     }
 }
 
+void StandaloneTranslatorRuntime::setCacheConfig(bool enabled, long ttl_sec, size_t max_entries,
+                                                bool persist, const std::string &dir) {
+    cache_.configure(enabled, ttl_sec, max_entries, persist, dir);
+}
+
+void StandaloneTranslatorRuntime::setIdleResidentSec(long sec) { idle_sec_ = sec; }
+
+TranslationCacheStats StandaloneTranslatorRuntime::cacheStats() const { return cache_.stats(); }
+
+void StandaloneTranslatorRuntime::clearCache() { cache_.clear(); }
+
+void StandaloneTranslatorRuntime::ensureModelLoadedLocked(std::string *error) {
+    if (model_loaded_.load()) return;
+    std::string err;
+    if (!model_.loadFromGguf(model_path_, load_threads_, &err)) {
+        if (error) *error = err;
+        return;
+    }
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        slots_[i].kv = HunyuanKVCache{};
+        slots_[i].cached_prompt_tokens.clear();
+    }
+    if (!slots_.empty()) {
+        slots_[0].kv = model_.createKvCache(max_ctx_);
+    }
+    model_loaded_.store(true);
+    std::cerr << "[hy-engine] model reloaded" << std::endl;
+}
+
+void StandaloneTranslatorRuntime::idleLoop() {
+    while (!stop_idle_.load()) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (stop_idle_.load()) break;
+        if (idle_sec_ <= 0 || !model_loaded_.load()) continue;
+        if (nowMsHC() - last_activity_ms_.load() < idle_sec_ * 1000) continue;
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        if (stop_scheduler_) break;
+        if (!waiting_queue_.empty()) continue;
+        size_t active = 0;
+        for (auto &s : slots_) { if (s.active) ++active; }
+        if (active > 0) continue;
+        model_.unload();
+        for (auto &s : slots_) {
+            s.kv = HunyuanKVCache{};
+            s.cached_prompt_tokens.clear();
+        }
+        model_loaded_.store(false);
+        std::cerr << "[hy-engine] idle " << idle_sec_ << "s, model unloaded" << std::endl;
+    }
+}
+
 bool StandaloneTranslatorRuntime::generateChat(
     const std::vector<std::pair<std::string, std::string>> &messages,
     int max_tokens,
@@ -447,38 +526,129 @@ bool StandaloneTranslatorRuntime::generateChat(
     std::string &full_output,
     GenerateStats *stats) {
     full_output.clear();
-    if (slots_.empty()) {
-        return false;
-    }
-    std::vector<int32_t> prompt_tokens = tokenizer_.encodeChatPrompt(messages, true);
-    if (prompt_tokens.empty() || prompt_tokens.size() >= max_ctx_) {
-        return false;
-    }
+    if (slots_.empty()) return false;
+    last_activity_ms_.store(nowMsHC());
 
-    auto req = std::make_shared<PendingRequest>();
-    req->prompt_tokens = std::move(prompt_tokens);
-    req->max_tokens = max_tokens;
-    req->sampling = sampling;
-    req->on_piece = on_piece;
-    req->stats = stats;
-
-    {
-        std::lock_guard<std::mutex> lk(queue_mu_);
-        if (stop_scheduler_) {
-            return false;
+    const bool use_cache = cache_.enabled();
+    std::string ckey;
+    if (use_cache) {
+        ckey = makeTranslationCacheKey(messages);
+        CachedTranslation hit;
+        if (cache_.lookup(ckey, hit)) {
+            full_output = hit.output;
+            if (on_piece) on_piece(hit.output);
+            if (stats) {
+                stats->prompt_tokens = hit.prompt_tokens;
+                stats->completion_tokens = hit.completion_tokens;
+                stats->cached_prefix_tokens = hit.prompt_tokens;
+            }
+            last_activity_ms_.store(nowMsHC());
+            return true;
         }
-        waiting_queue_.push_back(req);
     }
-    queue_cv_.notify_one();
 
+    std::shared_ptr<TranslationInFlight> flight;
+    bool owner = false;
+    if (use_cache) {
+        std::lock_guard<std::mutex> lk(flight_mu_);
+        auto it = flights_.find(ckey);
+        if (it != flights_.end()) {
+            flight = it->second;
+        } else {
+            flight = std::make_shared<TranslationInFlight>();
+            flights_[ckey] = flight;
+            owner = true;
+        }
+    }
+    if (use_cache && !owner) {
+        std::unique_lock<std::mutex> lk(flight->mu);
+        flight->cv.wait(lk, [&]() { return flight->done; });
+        if (flight->ok) {
+            full_output = flight->output;
+            if (on_piece) on_piece(full_output);
+            if (stats) {
+                stats->prompt_tokens = flight->prompt_tokens;
+                stats->completion_tokens = flight->completion_tokens;
+            }
+        }
+        return flight->ok;
+    }
+
+    bool ok = false;
+    std::string outp;
+    int ptok = 0;
+    int ctok = 0;
     {
-        std::unique_lock<std::mutex> lk(req->mu);
-        req->cv.wait(lk, [&]() { return req->finished; });
+        std::vector<int32_t> prompt_tokens = tokenizer_.encodeChatPrompt(messages, true);
+        if (!prompt_tokens.empty() && prompt_tokens.size() < max_ctx_) {
+            GenerateStats local_stats;
+            auto req = std::make_shared<PendingRequest>();
+            req->prompt_tokens = std::move(prompt_tokens);
+            req->max_tokens = max_tokens;
+            req->sampling = sampling;
+            req->on_piece = on_piece;
+            req->stats = &local_stats;
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                if (!stop_scheduler_) {
+                    if (!model_loaded_.load()) {
+                        std::string lerr;
+                        ensureModelLoadedLocked(&lerr);
+                    }
+                    if (model_loaded_.load()) {
+                        waiting_queue_.push_back(req);
+                        queued = true;
+                    }
+                }
+            }
+            if (queued) {
+                queue_cv_.notify_one();
+                {
+                    std::unique_lock<std::mutex> lk(req->mu);
+                    req->cv.wait(lk, [&]() { return req->finished; });
+                }
+                ok = req->ok;
+                if (ok) {
+                    outp = std::move(req->full_output);
+                    ptok = local_stats.prompt_tokens;
+                    ctok = local_stats.completion_tokens;
+                    if (stats) *stats = local_stats;
+                }
+            }
+        }
     }
-    if (req->ok) {
-        full_output = std::move(req->full_output);
+    if (ok) full_output = outp;
+
+    if (use_cache && owner) {
+        if (ok) {
+            CachedTranslation v;
+            v.output = outp;
+            v.prompt_tokens = ptok;
+            v.completion_tokens = ctok;
+            std::string src;
+            for (const auto &m : messages) {
+                if (!src.empty()) src += " | ";
+                src += m.second;
+            }
+            cache_.store(ckey, src, v);
+        }
+        {
+            std::lock_guard<std::mutex> lk(flight_mu_);
+            flights_.erase(ckey);
+        }
+        {
+            std::lock_guard<std::mutex> lk(flight->mu);
+            flight->done = true;
+            flight->ok = ok;
+            flight->output = outp;
+            flight->prompt_tokens = ptok;
+            flight->completion_tokens = ctok;
+        }
+        flight->cv.notify_all();
     }
-    return req->ok;
+    last_activity_ms_.store(nowMsHC());
+    return ok;
 }
 
 namespace {
@@ -568,7 +738,7 @@ bool readHttpRequest(int fd, std::string &method, std::string &path, std::string
 
 } // namespace
 
-int runHttpServer(StandaloneTranslatorRuntime &runtime, int port) {
+int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::string &host) {
     std::signal(SIGPIPE, SIG_IGN);
 
     const int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -581,17 +751,19 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port) {
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
 
     if (bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
         listen(srv, 64) != 0) {
-        std::cerr << "Error: failed to bind/listen on 127.0.0.1:" << port << "\n";
+        std::cerr << "Error: failed to bind/listen on " << host << ":" << port << "\n";
         close(srv);
         return 1;
     }
 
-    std::cout << "shadowbar-hy-engine listening on http://127.0.0.1:" << port
+    std::cout << "shadowbar-hy-engine listening on http://" << host << ":" << port
               << " (max_slots=" << runtime.maxSlots() << ")\n"
               << std::flush;
 
@@ -632,6 +804,20 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port) {
             sendHttpJson(
                 cli, 200,
                 R"({"object":"list","data":[{"id":"hy-mt2-1.8b-2bit","object":"model"}]})");
+            return;
+        }
+
+        if (method == "GET" && path == "/cache/stats") {
+            const auto st = runtime.cacheStats();
+            nlohmann::json j = {{"entries", st.entries}, {"hits", st.hits}, {"misses", st.misses},
+                                {"stores", st.stores}, {"evictions", st.evictions}};
+            sendHttpJson(cli, 200, j.dump());
+            return;
+        }
+
+        if (method == "POST" && path == "/cache/clear") {
+            runtime.clearCache();
+            sendHttpJson(cli, 200, R"({"status":"cleared"})");
             return;
         }
 

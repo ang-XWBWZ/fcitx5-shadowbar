@@ -1,0 +1,25 @@
+# shadowbar-hy-engine 配置文件示例
+# 默认路径: ~/.config/shadowbar/hy-engine.conf   (也可用 --config PATH 指定)
+# 优先级: CLI 参数 > 配置文件 > 内置默认
+
+# ---- 模型与服务 ----
+model = /home/li/.local/share/shadowbar/models/Hy-MT2-1.8B-2Bit.gguf
+host = 127.0.0.1          # 0.0.0.0 = 监听所有网卡
+port = 18081
+threads = 10
+ctx = 2048
+slots = 16
+
+# ---- 后端 / 指令集 ----
+backend = cpu             # cpu | vulkan(本引擎不支持, 会提示用 llama-server)
+isa = auto                # auto | vnni | bw | scalar   (显式指定 CPU 内核路径)
+
+# ---- 休眠/驻留 ----
+idle_resident_sec = 0     # 0=常驻不卸载; >0=空闲 N 秒后卸载模型, 下次请求自动重载
+
+# ---- 翻译结果缓存 ----
+cache = true              # 是否启用结果缓存
+cache_ttl_sec = 3600      # 默认 TTL(秒)
+cache_max_entries = 100000
+cache_persist = true      # 落盘(JSONL, 便于后期数据整理)
+cache_dir = /home/li/.cache/shadowbar/hy-engine-cache

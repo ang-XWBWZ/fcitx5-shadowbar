@@ -1,4 +1,5 @@
 #include "hy_engine/bpe_tokenizer.hpp"
+#include "hy_engine/config.hpp"
 #include "hy_engine/cpu_caps.hpp"
 #include "hy_engine/gguf_loader.hpp"
 #include "hy_engine/http_server.hpp"
@@ -883,6 +884,38 @@ int runNpuHeteroBench(const std::string &pdi_path,
 int main(int argc, char **argv) {
     using namespace shadowbar::hy_engine;
 
+    // ---- help ----
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--h" || a == "--help") {
+            std::cout << engineHelp(argv[0]);
+            return 0;
+        }
+    }
+
+    // ---- config: defaults <- config file <- CLI flags ----
+    HyEngineConfig cfg;
+    initDefaultConfig(cfg);
+    {
+        std::string cerr;
+        loadConfigFile(defaultConfigPath(), false, cfg, &cerr); // ignore if absent
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config" && i + 1 < argc) {
+            std::string cerr;
+            if (!loadConfigFile(argv[i + 1], true, cfg, &cerr)) {
+                std::cerr << "Error: " << cerr << std::endl;
+                return 1;
+            }
+            break;
+        }
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config") { ++i; continue; }
+        applyConfigFlag(argc, argv, i, cfg);
+    }
+    setIsaLevel(cfg.isa);
+
     if (argc >= 2 && std::string(argv[1]) == "--version") {
         std::cout << "shadowbar-hy-engine 0.1.0-m1 (Q2_0C repacked AVX-512VNNI ops)\n";
         return 0;
@@ -1008,35 +1041,51 @@ int main(int argc, char **argv) {
         return runConcurrentBench(argv[2], concurrency, max_tokens, threads, npu_opts);
     }
 
-    if (argc >= 3 && std::string(argv[1]) == "--serve") {
-        int port = 18099;
-        size_t threads = 10;
-        size_t ctx = 2048;
-        size_t slots = 16;
-        NpuPrefillOpts npu_opts;
-        for (int i = 3; i < argc; ++i) {
-            const std::string flag = argv[i];
-            if (flag == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
-            else if (flag == "--threads" && i + 1 < argc) threads = static_cast<size_t>(std::atoi(argv[++i]));
-            else if (flag == "--ctx" && i + 1 < argc) ctx = static_cast<size_t>(std::atoi(argv[++i]));
-            else if (flag == "--slots" && i + 1 < argc) slots = static_cast<size_t>(std::atoi(argv[++i]));
-            else parsePrefillFlag(argc, argv, i, npu_opts);
-        }
-        StandaloneTranslatorRuntime rt;
-        std::string err;
-        if (!rt.load(argv[2], ctx, threads, &err, slots)) {
-            std::cerr << "Error loading model: " << err << "\n";
+    if (argc >= 2 && std::string(argv[1]) == "--serve") {
+        std::string model = cfg.model;
+        if (argc >= 3 && argv[2][0] != '-') model = argv[2];
+        if (model.empty()) model = findDefaultModel();
+        if (model.empty()) {
+            std::cerr << "Error: 未指定模型且默认目录未找到 .gguf。请用 --model PATH，或把模型放到 ~/.local/share/shadowbar/models/" << std::endl;
             return 1;
         }
+        cfg.model = model;
+        {
+            std::string wp;
+            if (writeDefaultConfigIfMissing(cfg, &wp)) {
+                std::cerr << "[hy-engine] 已生成默认配置: " << wp << "（下次可直接 --serve）" << std::endl;
+            }
+        }
+        if (cfg.backend == Backend::Vulkan) {
+            std::cerr << "Error: --vulkan 未在本引擎实现；Vulkan/GPU 请使用通用引擎 llama-server。" << std::endl;
+            return 2;
+        }
+        NpuPrefillOpts npu_opts;
+        for (int i = 2; i < argc; ++i) {
+            parsePrefillFlag(argc, argv, i, npu_opts);
+        }
+        StandaloneTranslatorRuntime rt;
+        rt.setCacheConfig(cfg.cache_enabled, cfg.cache_ttl_sec, cfg.cache_max_entries,
+                          cfg.cache_persist, cfg.cache_dir);
+        rt.setIdleResidentSec(cfg.idle_resident_sec);
+        std::string err;
+        if (!rt.load(model, cfg.ctx, cfg.threads, &err, cfg.slots)) {
+            std::cerr << "Error loading model: " << err << std::endl;
+            return 1;
+        }
+        std::cerr << "[hy-engine] backend=cpu isa=" << isaName(cfg.isa)
+                  << " cache=" << (cfg.cache_enabled ? "on" : "off")
+                  << " ttl=" << cfg.cache_ttl_sec << "s persist=" << (cfg.cache_persist ? "on" : "off")
+                  << " idle=" << cfg.idle_resident_sec << "s host=" << cfg.host << ":" << cfg.port << std::endl;
         if (npu_opts.enabled()) {
             if (!rt.enableNpuPrefill(npu_opts.pdi_path, npu_opts.insts_path, 64,
                                      npu_opts.mlp_slices, "/dev/accel/accel0", &err,
                                      npu_opts.down_chunks, npu_opts.enable_attn_proj)) {
-                std::cerr << "Error enabling NPU prefill: " << err << "\n";
+                std::cerr << "Error enabling NPU prefill: " << err << std::endl;
                 return 1;
             }
         }
-        return runHttpServer(rt, port);
+        return runHttpServer(rt, cfg.port, cfg.host);
     }
 
     if (argc >= 3 && std::string(argv[1]) == "--inspect") {

@@ -139,8 +139,59 @@ jobs:
             dist/shadowbar-llama-server-linux-amd64.tar.gz
             dist/shadowbar-llama-server-linux-amd64.tar.gz.sha256
 
+  build-dedicated-engine:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:bookworm
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates \
+            cmake \
+            build-essential \
+            pkgconf \
+            binutils \
+            libcurl4-openssl-dev \
+            nlohmann-json3-dev \
+            libsqlite3-dev \
+            zlib1g-dev
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and test dedicated Hy-MT2 engine (shadowbar-hy-engine)
+        run: |
+          cmake -S . -B build-dedicated \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_FCITX5_ADDON=OFF \
+            -DBUILD_CLI_SIM=OFF \
+            -DBUILD_FLOATING_UI=OFF \
+            -DBUILD_DEDICATED_ENGINE=ON \
+            -DBUILD_TESTS=ON
+          cmake --build build-dedicated --target shadowbar-hy-engine test_dedicated_ops -j
+          ctest --test-dir build-dedicated -R shadowbar_dedicated_ops --output-on-failure -V
+          mkdir -p dist
+          install -Dm755 build-dedicated/dedicated-engine/shadowbar-hy-engine dist/shadowbar-hy-engine
+          strip --strip-unneeded dist/shadowbar-hy-engine || true
+          ldd dist/shadowbar-hy-engine
+          tar -C dist -czf dist/shadowbar-hy-engine-linux-amd64.tar.gz shadowbar-hy-engine
+          (cd dist && sha256sum shadowbar-hy-engine-linux-amd64.tar.gz > shadowbar-hy-engine-linux-amd64.tar.gz.sha256)
+          ls -lh dist/
+
+      - name: Upload dedicated engine tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowbar-hy-engine-linux-amd64
+          path: |
+            dist/shadowbar-hy-engine-linux-amd64.tar.gz
+            dist/shadowbar-hy-engine-linux-amd64.tar.gz.sha256
+
   release:
-    needs: [build-test-deb, build-llama-server]
+    needs: [build-test-deb, build-llama-server, build-dedicated-engine]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -159,7 +210,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          (cd release-assets && sha256sum *.deb shadowbar-llama-server-linux-amd64.tar.gz > SHA256SUMS.txt)
+          (cd release-assets && sha256sum *.deb shadowbar-llama-server-linux-amd64.tar.gz shadowbar-hy-engine-linux-amd64.tar.gz > SHA256SUMS.txt)
           ls -lh release-assets/
           if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/* --repo "${REPO}" --clobber

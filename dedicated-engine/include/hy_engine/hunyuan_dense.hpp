@@ -108,6 +108,9 @@ public:
     HunyuanDenseModel() = default;
     ~HunyuanDenseModel();
 
+    /// Releases repacked weights / mmap / scratch so the object can be reloaded later.
+    void unload();
+
     HunyuanDenseModel(const HunyuanDenseModel &) = delete;
     HunyuanDenseModel &operator=(const HunyuanDenseModel &) = delete;
 

@@ -62,3 +62,7 @@ config/config.toml
 Testing/
 __pycache__/
 *.py[cod]
+
+# local build artifacts
+/shadowbar-hy-engine-static-x86_64
+__pycache__/
