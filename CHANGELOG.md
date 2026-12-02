@@ -13,6 +13,10 @@ All notable changes to **fcitx5-shadowbar** are documented in this file.
 
 - Fixed a crash that terminated the engine while streaming translations: byte-level BPE can split one multibyte character across tokens, and serializing a partial-UTF-8 SSE delta (`nlohmann::json type_error.316: incomplete UTF-8 string`) on the scheduler thread called `std::terminate`. SSE deltas are now buffered to UTF-8 code-point boundaries, all dynamic JSON dumps use `error_handler_t::replace`, and per-request callbacks are exception-guarded.
 
+### Sampling parity (`dedicated-engine/`)
+
+- The HTTP engine now honors `repeat_penalty` (aka `repetition_penalty`), `presence_penalty` and `frequency_penalty` from the request over a 64-token recent window, so gateway/ShadowBar traffic that relied on these (e.g. `repeat_penalty=1.05`) behaves like the `llama-server` path instead of silently ignoring them.
+
 ## [0.1.6] - 2026-12-01
 
 ### Out-of-the-Box 2-bit Engine Release, Skylake AVX-512BW & Auto XDNA2 NPU Offload

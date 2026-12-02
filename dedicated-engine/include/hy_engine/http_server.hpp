@@ -27,6 +27,9 @@ struct SamplingParams {
     float top_p = 0.8f;
     int top_k = 20;
     uint32_t seed = 42;
+    float repeat_penalty = 1.0f;     // llama-style; 1.0 = disabled
+    float presence_penalty = 0.0f;   // OpenAI-style additive penalty (per seen token)
+    float frequency_penalty = 0.0f;  // OpenAI-style additive penalty (scaled by count)
 };
 
 /// Samples next token ID from logits using top-k, top-p, and temperature (greedy if temp <= 0).

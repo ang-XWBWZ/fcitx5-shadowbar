@@ -129,6 +129,33 @@ size_t utf8CompletePrefixLen(const std::string &s) {
     return leadpos;                     // trailing sequence incomplete
 }
 
+// Applies llama-style repeat penalty and OpenAI-style presence/frequency
+// penalties to a mutable logits row, using a recent-token window.
+void applySamplingPenalties(float *logits, size_t vocab,
+                            const std::deque<int32_t> &recent,
+                            const SamplingParams &sp) {
+    if (sp.repeat_penalty == 1.0f && sp.presence_penalty == 0.0f &&
+        sp.frequency_penalty == 0.0f) {
+        return;
+    }
+    std::unordered_map<int32_t, int> counts;
+    counts.reserve(recent.size());
+    for (int32_t id : recent) {
+        if (id >= 0 && static_cast<size_t>(id) < vocab) ++counts[id];
+    }
+    for (const auto &kv : counts) {
+        const int32_t id = kv.first;
+        const int cnt = kv.second;
+        float l = logits[id];
+        if (sp.repeat_penalty != 1.0f) {
+            l = (l > 0.0f) ? l / sp.repeat_penalty : l * sp.repeat_penalty;
+        }
+        if (sp.presence_penalty != 0.0f) l -= sp.presence_penalty;
+        if (sp.frequency_penalty != 0.0f) l -= sp.frequency_penalty * static_cast<float>(cnt);
+        logits[id] = l;
+    }
+}
+
 } // namespace
 
 int32_t sampleNextToken(std::vector<float> &logits,
@@ -154,6 +181,7 @@ struct StandaloneTranslatorRuntime::PendingRequest {
 struct StandaloneTranslatorRuntime::SequenceSlot {
     HunyuanKVCache kv;
     std::vector<int32_t> cached_prompt_tokens;
+    std::deque<int32_t> recent_ids;  // recent token window for sampling penalties
 
     bool active = false;
     bool prefilling = false;
@@ -359,6 +387,14 @@ void StandaloneTranslatorRuntime::schedulerLoop() {
                 s.t_start = Clock::now();
                 s.has_first_token = false;
                 s.cached_prompt_tokens = req->prompt_tokens;
+                s.recent_ids.clear();
+                {
+                    const size_t keep = std::min<size_t>(64, req->prompt_tokens.size());
+                    for (size_t ri = req->prompt_tokens.size() - keep;
+                         ri < req->prompt_tokens.size(); ++ri) {
+                        s.recent_ids.push_back(req->prompt_tokens[ri]);
+                    }
+                }
                 slot_kv_ptrs[best_slot] = &s.kv;
             }
 
@@ -461,9 +497,10 @@ void StandaloneTranslatorRuntime::schedulerLoop() {
                 s.t_first_token = Clock::now();
                 s.has_first_token = true;
             }
-            const float *logits_ptr = (batch.size() == 1)
-                                          ? single_logits.data()
-                                          : (ws.logits_batch.data() + k * vocab_size);
+            float *logits_ptr = (batch.size() == 1)
+                                    ? single_logits.data()
+                                    : (ws.logits_batch.data() + k * vocab_size);
+            applySamplingPenalties(logits_ptr, vocab_size, s.recent_ids, s.req->sampling);
             const int32_t tok =
                 sampleNextTokenSpan(logits_ptr, vocab_size, s.req->sampling, s.rng);
             if (tok == eos_id || tok == eot_id || tok == bos_id) {
@@ -484,6 +521,8 @@ void StandaloneTranslatorRuntime::schedulerLoop() {
                 }
             }
             s.next_token = tok;
+            s.recent_ids.push_back(tok);
+            if (s.recent_ids.size() > 64) s.recent_ids.pop_front();
             if (s.comp_count >= s.limit || s.decode_pos >= s.kv.max_seq) {
                 slots_to_finish.push_back(s_idx);
             }
@@ -1108,6 +1147,10 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
                 sp.top_p = j.value("top_p", 0.8f);
                 sp.top_k = j.value("top_k", 20);
                 sp.seed = j.value("seed", 42u);
+                sp.repeat_penalty =
+                    j.value("repeat_penalty", j.value("repetition_penalty", 1.0f));
+                sp.presence_penalty = j.value("presence_penalty", 0.0f);
+                sp.frequency_penalty = j.value("frequency_penalty", 0.0f);
                 const int max_tokens = j.value("max_tokens", 512);
                 const bool stream = j.value("stream", false);
 
