@@ -101,6 +101,34 @@ int32_t sampleNextTokenSpan(const float *logits,
     return cands[dist(rng)].second;
 }
 
+// Returns the length of the prefix of `s` that ends on a complete UTF-8 code
+// point boundary, holding back any trailing incomplete multibyte sequence.
+// GPT-2 byte-level BPE can split one character across several tokens, so a
+// streamed piece may end mid-character; nlohmann::json::dump() would throw
+// (incomplete UTF-8) if that piece is serialized. Buffer until it is complete.
+size_t utf8CompletePrefixLen(const std::string &s) {
+    const size_t n = s.size();
+    if (n == 0) return 0;
+    size_t i = n;
+    size_t back = 0;
+    while (i > 0 && back < 4) {
+        const unsigned char c = static_cast<unsigned char>(s[i - 1]);
+        if ((c & 0xC0) == 0x80) { --i; ++back; }
+        else break;
+    }
+    if (i == 0) return 0;  // only continuation bytes; malformed
+    const size_t leadpos = i - 1;
+    const unsigned char lead = static_cast<unsigned char>(s[leadpos]);
+    size_t need;
+    if ((lead & 0x80) == 0x00) need = 1;
+    else if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else return leadpos;  // invalid lead byte; hold from here
+    if (leadpos + need <= n) return n;  // trailing sequence complete
+    return leadpos;                     // trailing sequence incomplete
+}
+
 } // namespace
 
 int32_t sampleNextToken(std::vector<float> &logits,
@@ -448,7 +476,11 @@ void StandaloneTranslatorRuntime::schedulerLoop() {
             if (!piece.empty()) {
                 s.req->full_output += piece;
                 if (s.req->on_piece) {
-                    s.req->on_piece(piece);
+                    try {
+                        s.req->on_piece(piece);
+                    } catch (...) {
+                        // A client callback must never terminate the scheduler thread.
+                    }
                 }
             }
             s.next_token = tok;
@@ -1089,18 +1121,31 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
 
                     std::string full_out;
                     StandaloneTranslatorRuntime::GenerateStats stats;
+                    std::string stream_buf;
+                    auto flush_stream = [&](bool final) {
+                        const size_t cut =
+                            final ? stream_buf.size() : utf8CompletePrefixLen(stream_buf);
+                        if (cut == 0) return;
+                        nlohmann::json ev = {
+                            {"choices",
+                             nlohmann::json::array(
+                                 {{{"index", 0},
+                                   {"delta", {{"content", stream_buf.substr(0, cut)}}}}})}};
+                        const std::string frame =
+                            "data: " +
+                            ev.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                            "\n\n";
+                        sendAll(cli, frame.data(), frame.size());
+                        stream_buf.erase(0, cut);
+                    };
                     runtime.generateChat(
                         msgs, max_tokens, sp,
                         [&](const std::string &piece) {
-                            nlohmann::json ev = {
-                                {"choices",
-                                 nlohmann::json::array(
-                                     {{{"index", 0},
-                                       {"delta", {{"content", piece}}}}})}};
-                            const std::string frame = "data: " + ev.dump() + "\n\n";
-                            sendAll(cli, frame.data(), frame.size());
+                            stream_buf += piece;
+                            flush_stream(false);
                         },
                         full_out, &stats);
+                    flush_stream(true);
 
                     nlohmann::json final_ev = {
                         {"choices",
@@ -1115,7 +1160,9 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
                            stats.prompt_tokens + stats.completion_tokens},
                           {"prompt_tokens_details", {{"cached_tokens", stats.cached_prefix_tokens}}}}}};
                     const std::string end_frames =
-                        "data: " + final_ev.dump() + "\n\ndata: [DONE]\n\n";
+                        "data: " +
+                        final_ev.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+                        "\n\ndata: [DONE]\n\n";
                     sendAll(cli, end_frames.data(), end_frames.size());
                 } else {
                     std::string full_out;
@@ -1134,7 +1181,9 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
                           {"total_tokens",
                            stats.prompt_tokens + stats.completion_tokens},
                           {"prompt_tokens_details", {{"cached_tokens", stats.cached_prefix_tokens}}}}}};
-                    sendHttpJson(cli, 200, resp.dump());
+                    sendHttpJson(
+                        cli, 200,
+                        resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
                 }
             } catch (const std::exception &e) {
                 nlohmann::json err = {{"error", {{"message", e.what()}}}};

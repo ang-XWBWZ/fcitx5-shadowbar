@@ -162,7 +162,7 @@ void TranslationCache::appendToDiskLocked(const std::string &key, const std::str
     std::filesystem::create_directories(dir_, ec);
     std::ofstream out(file_, std::ios::app);
     if (!out) return;
-    out << j.dump() << "\n";
+    out << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << "\n";
 }
 
 TranslationCacheStats TranslationCache::stats() const {
