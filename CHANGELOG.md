@@ -2,6 +2,13 @@
 
 All notable changes to **fcitx5-shadowbar** are documented in this file.
 
+## [Unreleased]
+
+### Monitoring & Cache Observability (`dedicated-engine/`)
+
+- **Read-only `/status` endpoint**: `GET /status` (alias `/stats`) returns a JSON snapshot of basic model/ISA info, runtime occupancy (loaded, slots, waiting queue), workload (requests, prompt/completion tokens, cached-prefix tokens), speed (avg prefill/decode ms, tok/s, last request), cache stats, and system resources (RSS, loadavg, memory). It accepts no parameters, has no side effects, and returns `405` for non-GET methods.
+- **OpenAI-standard cache usage**: `/v1/chat/completions` (streaming and non-streaming) now returns `usage.prompt_tokens_details.cached_tokens`, reflecting prompt-prefix tokens served from the slot KV prefix cache, so gateways/logging can account cache hits per request.
+
 ## [0.1.6] - 2026-12-01
 
 ### Out-of-the-Box 2-bit Engine Release, Skylake AVX-512BW & Auto XDNA2 NPU Offload

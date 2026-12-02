@@ -1,4 +1,5 @@
 #include "hy_engine/http_server.hpp"
+#include "hy_engine/config.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -7,10 +8,14 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <iostream>
 #include <netinet/in.h>
 #include <numeric>
+#include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -138,7 +143,8 @@ struct StandaloneTranslatorRuntime::SequenceSlot {
     bool has_first_token = false;
 };
 
-StandaloneTranslatorRuntime::StandaloneTranslatorRuntime() = default;
+StandaloneTranslatorRuntime::StandaloneTranslatorRuntime()
+    : start_time_(std::chrono::steady_clock::now()) {}
 
 StandaloneTranslatorRuntime::~StandaloneTranslatorRuntime() {
     stopScheduler();
@@ -560,6 +566,7 @@ bool StandaloneTranslatorRuntime::generateChat(
     full_output.clear();
     if (slots_.empty()) return false;
     last_activity_ms_.store(nowMsHC());
+    { std::lock_guard<std::mutex> lk(stats_mu_); ++req_total_; }
 
     const bool use_cache = cache_.enabled();
     std::string ckey;
@@ -646,6 +653,24 @@ bool StandaloneTranslatorRuntime::generateChat(
                     ptok = local_stats.prompt_tokens;
                     ctok = local_stats.completion_tokens;
                     if (stats) *stats = local_stats;
+                    std::lock_guard<std::mutex> lk(stats_mu_);
+                    ++req_inference_;
+                    tok_prompt_total_ += static_cast<uint64_t>(local_stats.prompt_tokens);
+                    tok_completion_total_ += static_cast<uint64_t>(local_stats.completion_tokens);
+                    tok_cached_prefix_total_ += static_cast<uint64_t>(local_stats.cached_prefix_tokens);
+                    prefill_ms_total_ += local_stats.prefill_ms;
+                    decode_ms_total_ += local_stats.decode_ms;
+                    last_prompt_ = local_stats.prompt_tokens;
+                    last_completion_ = local_stats.completion_tokens;
+                    last_cached_prefix_ = local_stats.cached_prefix_tokens;
+                    last_prefill_ms_ = local_stats.prefill_ms;
+                    last_decode_ms_ = local_stats.decode_ms;
+                    const double _tot_ms = local_stats.prefill_ms + local_stats.decode_ms;
+                    last_tok_s_ = _tot_ms > 0.0 ? local_stats.completion_tokens * 1000.0 / _tot_ms : 0.0;
+                    last_req_wall_ms_ = nowMsHC();
+                } else {
+                    std::lock_guard<std::mutex> lk(stats_mu_);
+                    ++req_errors_;
                 }
             }
         }
@@ -681,6 +706,173 @@ bool StandaloneTranslatorRuntime::generateChat(
     }
     last_activity_ms_.store(nowMsHC());
     return ok;
+}
+
+std::string StandaloneTranslatorRuntime::statusJson() const {
+    using namespace std::chrono;
+    nlohmann::json j;
+    j["service"] = "shadowbar-hy-engine";
+    j["version"] = "0.1.0-m1";
+    j["read_only"] = true;
+    j["pid"] = static_cast<long>(::getpid());
+    const long long now_wall = nowMsHC();
+    j["time_ms"] = now_wall;
+    {
+        std::time_t tt = std::time(nullptr);
+        std::tm tmv{};
+        localtime_r(&tt, &tmv);
+        char buf[40];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", &tmv);
+        j["time"] = std::string(buf);
+    }
+    j["uptime_sec"] =
+        duration_cast<duration<double>>(steady_clock::now() - start_time_).count();
+
+    // ---- basic info ----
+    const HyMt2ModelConfig &mc = model_.config();
+    std::string base = model_path_;
+    const auto slash = base.find_last_of('/');
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    nlohmann::json basic;
+    basic["model_file"] = base;
+    basic["model_path"] = model_path_;
+    basic["architecture"] = mc.architecture;
+    basic["n_layers"] = mc.block_count;
+    basic["n_embd"] = mc.embedding_length;
+    basic["n_ff"] = mc.feed_forward_length;
+    basic["n_head"] = mc.head_count;
+    basic["n_head_kv"] = mc.head_count_kv;
+    basic["key_length"] = mc.key_length;
+    basic["value_length"] = mc.value_length;
+    basic["vocab_size"] = model_.vocabSize();
+    basic["ctx_max"] = max_ctx_;
+    basic["threads"] = load_threads_;
+    basic["slots_max"] = max_slots_;
+    basic["backend"] = model_.isNpuPrefillEnabled() ? "npu+cpu" : "cpu";
+    basic["isa"] = isaName(isaLevel());
+    basic["cpu_caps"] = formatCpuCapabilities(detectCpuCapabilities());
+    j["basic"] = basic;
+
+    // ---- runtime / occupancy ----
+    const std::vector<bool> states = slotBusyStates();
+    nlohmann::json jslots = nlohmann::json::array();
+    for (size_t i = 0; i < states.size(); ++i) {
+        nlohmann::json s;
+        s["id"] = i;
+        s["processing"] = states[i];
+        jslots.push_back(s);
+    }
+    size_t waiting = 0;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        waiting = waiting_queue_.size();
+    }
+    const size_t active = active_slots_count_.load(std::memory_order_relaxed);
+    nlohmann::json rt;
+    rt["model_loaded"] = model_loaded_.load();
+    rt["busy"] = active > 0;
+    rt["slots_active"] = active;
+    rt["slots_max"] = max_slots_;
+    rt["waiting_queue"] = waiting;
+    rt["slots"] = jslots;
+    j["runtime"] = rt;
+
+    // ---- workload + speed ----
+    nlohmann::json wl;
+    nlohmann::json sp;
+    nlohmann::json last;
+    {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        wl["requests_total"] = req_total_;
+        wl["requests_inference"] = req_inference_;
+        wl["requests_errors"] = req_errors_;
+        wl["prompt_tokens_total"] = tok_prompt_total_;
+        wl["completion_tokens_total"] = tok_completion_total_;
+        wl["cached_prefix_tokens_total"] = tok_cached_prefix_total_;
+        wl["avg_prompt_tokens"] =
+            req_inference_ ? static_cast<double>(tok_prompt_total_) / req_inference_ : 0.0;
+        wl["avg_completion_tokens"] =
+            req_inference_ ? static_cast<double>(tok_completion_total_) / req_inference_ : 0.0;
+        const double total_ms = prefill_ms_total_ + decode_ms_total_;
+        sp["avg_prefill_ms"] = req_inference_ ? prefill_ms_total_ / req_inference_ : 0.0;
+        sp["avg_decode_ms"] = req_inference_ ? decode_ms_total_ / req_inference_ : 0.0;
+        sp["avg_tok_per_s"] =
+            total_ms > 0.0 ? static_cast<double>(tok_completion_total_) * 1000.0 / total_ms : 0.0;
+        last["prompt_tokens"] = last_prompt_;
+        last["completion_tokens"] = last_completion_;
+        last["cached_prefix_tokens"] = last_cached_prefix_;
+        last["prefill_ms"] = last_prefill_ms_;
+        last["decode_ms"] = last_decode_ms_;
+        last["tok_per_s"] = last_tok_s_;
+        last["ago_sec"] = last_req_wall_ms_
+                              ? static_cast<double>(now_wall - last_req_wall_ms_) / 1000.0
+                              : -1.0;
+        sp["last"] = last;
+    }
+    j["workload"] = wl;
+    j["speed"] = sp;
+
+    // ---- translation cache ----
+    const TranslationCacheStats cs = cacheStats();
+    nlohmann::json ca;
+    ca["entries"] = cs.entries;
+    ca["hits"] = cs.hits;
+    ca["misses"] = cs.misses;
+    ca["stores"] = cs.stores;
+    ca["evictions"] = cs.evictions;
+    const double lookups = static_cast<double>(cs.hits + cs.misses);
+    ca["hit_rate"] = lookups > 0.0 ? static_cast<double>(cs.hits) / lookups : 0.0;
+    j["cache"] = ca;
+
+    // ---- system resources ----
+    double rss_mb = -1.0;
+    {
+        std::ifstream st("/proc/self/status");
+        std::string line;
+        while (std::getline(st, line)) {
+            if (line.rfind("VmRSS:", 0) == 0) {
+                rss_mb = std::atof(line.c_str() + 6) / 1024.0;
+                break;
+            }
+        }
+    }
+    double la1 = -1.0, la5 = -1.0, la15 = -1.0;
+    {
+        std::ifstream f("/proc/loadavg");
+        if (f) f >> la1 >> la5 >> la15;
+    }
+    double mem_total = -1.0, mem_avail = -1.0;
+    {
+        std::ifstream f("/proc/meminfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("MemTotal:", 0) == 0 || line.rfind("MemAvailable:", 0) == 0) {
+                std::istringstream is(line);
+                std::string k, u;
+                double v = 0.0;
+                is >> k >> v >> u;
+                if (k == "MemTotal:") mem_total = v / 1024.0;
+                else mem_avail = v / 1024.0;
+            }
+        }
+    }
+    double host_up = 0.0;
+    {
+        std::ifstream f("/proc/uptime");
+        if (f) f >> host_up;
+    }
+    nlohmann::json sys;
+    sys["rss_mb"] = rss_mb;
+    sys["loadavg_1m"] = la1;
+    sys["loadavg_5m"] = la5;
+    sys["loadavg_15m"] = la15;
+    sys["host_uptime_sec"] = host_up;
+    sys["cpu_count"] = static_cast<long>(sysconf(_SC_NPROCESSORS_ONLN));
+    sys["mem_total_mb"] = mem_total;
+    sys["mem_available_mb"] = mem_avail;
+    j["system"] = sys;
+
+    return j.dump();
 }
 
 namespace {
@@ -828,6 +1020,16 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
             return;
         }
 
+        if (path == "/status" || path == "/stats") {
+            if (method != "GET") {
+                sendHttpJson(cli, 405,
+                             R"({"error":"method_not_allowed","hint":"read-only; use GET"})");
+                return;
+            }
+            sendHttpJson(cli, 200, runtime.statusJson());
+            return;
+        }
+
         if (method == "GET" && path == "/slots") {
             const auto states = runtime.slotBusyStates();
             nlohmann::json arr = nlohmann::json::array();
@@ -910,7 +1112,8 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
                          {{"prompt_tokens", stats.prompt_tokens},
                           {"completion_tokens", stats.completion_tokens},
                           {"total_tokens",
-                           stats.prompt_tokens + stats.completion_tokens}}}};
+                           stats.prompt_tokens + stats.completion_tokens},
+                          {"prompt_tokens_details", {{"cached_tokens", stats.cached_prefix_tokens}}}}}};
                     const std::string end_frames =
                         "data: " + final_ev.dump() + "\n\ndata: [DONE]\n\n";
                     sendAll(cli, end_frames.data(), end_frames.size());
@@ -929,7 +1132,8 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
                          {{"prompt_tokens", stats.prompt_tokens},
                           {"completion_tokens", stats.completion_tokens},
                           {"total_tokens",
-                           stats.prompt_tokens + stats.completion_tokens}}}};
+                           stats.prompt_tokens + stats.completion_tokens},
+                          {"prompt_tokens_details", {{"cached_tokens", stats.cached_prefix_tokens}}}}}};
                     sendHttpJson(cli, 200, resp.dump());
                 }
             } catch (const std::exception &e) {

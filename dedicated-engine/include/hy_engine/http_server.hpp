@@ -5,6 +5,7 @@
 #include "hy_engine/translation_cache.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -91,6 +92,11 @@ public:
     bool isBusy() const { return activeSlotsCount() > 0; }
     std::vector<bool> slotBusyStates() const;
 
+    /// Read-only JSON snapshot: basic info, runtime/occupancy, workload, speed,
+    /// cache and system resources. Performs no mutation and accepts no parameters;
+    /// intended for monitoring only.
+    std::string statusJson() const;
+
 private:
     struct PendingRequest;
     struct SequenceSlot;
@@ -135,9 +141,28 @@ private:
     bool stop_scheduler_ = false;
     std::thread scheduler_thread_;
     std::atomic<size_t> active_slots_count_{0};
+
+    // ---- read-only status metrics (guarded by stats_mu_) ----
+    std::chrono::steady_clock::time_point start_time_;
+    mutable std::mutex stats_mu_;
+    uint64_t req_total_ = 0;
+    uint64_t req_inference_ = 0;
+    uint64_t req_errors_ = 0;
+    uint64_t tok_prompt_total_ = 0;
+    uint64_t tok_completion_total_ = 0;
+    uint64_t tok_cached_prefix_total_ = 0;
+    double prefill_ms_total_ = 0.0;
+    double decode_ms_total_ = 0.0;
+    int last_prompt_ = 0;
+    int last_completion_ = 0;
+    int last_cached_prefix_ = 0;
+    double last_prefill_ms_ = 0.0;
+    double last_decode_ms_ = 0.0;
+    double last_tok_s_ = 0.0;
+    long long last_req_wall_ms_ = 0;
 };
 
-/// Multi-threaded HTTP/1.1 server exposing `/health`, `/slots`, and concurrent `/v1/chat/completions`.
+/// Multi-threaded HTTP/1.1 server exposing `/health`, `/status`, `/slots`, and concurrent `/v1/chat/completions`.
 /// `host` selects the bind address; pass "0.0.0.0" to listen on all interfaces (default loopback).
 int runHttpServer(StandaloneTranslatorRuntime &runtime, int port,
                   const std::string &host = "127.0.0.1");
