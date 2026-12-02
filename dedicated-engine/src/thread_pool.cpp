@@ -59,11 +59,19 @@ void WorkerPool::parallelFor(
 
     current_fn_ = &fn;
     current_items_ = total_items;
-    // Dynamic 4-row-aligned chunking balances fast Zen 5 vs compact Zen 5c cores.
-    size_t chunk = total_items / (total_threads_ * 4);
-    chunk = std::max<size_t>(4, (chunk + 3) & ~size_t(3));
-    if (total_items < total_threads_ * 4) {
-        chunk = std::max<size_t>(1, total_items / total_threads_);
+    // Small workloads (e.g. 16 heads or 32 batch tokens) use fine 1-2 item chunks
+    // so no straggler thread takes 2x items; large row matrices align to 8 rows
+    // to match 8-row SIMD unrolling while balancing Zen 5 + Zen 5c cores.
+    size_t chunk = 1;
+    if (total_items >= total_threads_ * 12) {
+        chunk = total_items / (total_threads_ * 5);
+        chunk = std::max<size_t>(8, (chunk + 7) & ~size_t(7));
+    } else if (total_items > total_threads_ * 4) {
+        chunk = std::max<size_t>(1, total_items / (total_threads_ * 3));
+    } else if (total_items > total_threads_ * 2) {
+        chunk = 2;
+    } else {
+        chunk = 1;
     }
     current_chunk_ = chunk;
     next_item_.store(0, std::memory_order_relaxed);
@@ -87,7 +95,7 @@ void WorkerPool::parallelFor(
     }
 
     if (active_remaining_.fetch_sub(1, std::memory_order_acq_rel) > 1) {
-        for (int spin = 0; spin < 65536; ++spin) {
+        for (int spin = 0; spin < 16384; ++spin) {
             if (active_remaining_.load(std::memory_order_acquire) == 0) {
                 return;
             }
@@ -106,8 +114,9 @@ void WorkerPool::workerLoop(size_t worker_id) {
     uint64_t seen_gen = 0;
     for (;;) {
         bool ready = false;
-        // Brief active spin (~400 us across pauses) eliminates 161 futex wakeups/token.
-        for (int spin = 0; spin < 65536; ++spin) {
+        // Brief active spin (~250 us across pauses) eliminates futex wakeups inside layers
+        // while releasing SMT siblings much sooner when idle.
+        for (int spin = 0; spin < 16384; ++spin) {
             if (stop_.load(std::memory_order_acquire)) {
                 return;
             }

@@ -91,6 +91,73 @@ inline void accumScaledAvx512F(float *dst, const float *src, float scale, size_t
         dst[d] += scale * src[d];
     }
 }
+__attribute__((target("avx512f")))
+inline void dotProduct4Avx512F(const float *q0,
+                               const float *q1,
+                               const float *q2,
+                               const float *q3,
+                               const float *k,
+                               size_t n,
+                               float &s0,
+                               float &s1,
+                               float &s2,
+                               float &s3) {
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps();
+    __m512 a3 = _mm512_setzero_ps();
+    size_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        const __m512 kv = _mm512_loadu_ps(k + d);
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q0 + d), kv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q1 + d), kv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q2 + d), kv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q3 + d), kv, a3);
+    }
+    s0 = _mm512_reduce_add_ps(a0);
+    s1 = _mm512_reduce_add_ps(a1);
+    s2 = _mm512_reduce_add_ps(a2);
+    s3 = _mm512_reduce_add_ps(a3);
+    for (; d < n; ++d) {
+        const float kv = k[d];
+        s0 += q0[d] * kv;
+        s1 += q1[d] * kv;
+        s2 += q2[d] * kv;
+        s3 += q3[d] * kv;
+    }
+}
+
+__attribute__((target("avx512f")))
+inline void accumScaled4Avx512F(float *o0,
+                                 float *o1,
+                                 float *o2,
+                                 float *o3,
+                                 const float *v,
+                                 float w0,
+                                 float w1,
+                                 float w2,
+                                 float w3,
+                                 size_t n) {
+    const __m512 vw0 = _mm512_set1_ps(w0);
+    const __m512 vw1 = _mm512_set1_ps(w1);
+    const __m512 vw2 = _mm512_set1_ps(w2);
+    const __m512 vw3 = _mm512_set1_ps(w3);
+    size_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        const __m512 vv = _mm512_loadu_ps(v + d);
+        _mm512_storeu_ps(o0 + d, _mm512_fmadd_ps(vv, vw0, _mm512_loadu_ps(o0 + d)));
+        _mm512_storeu_ps(o1 + d, _mm512_fmadd_ps(vv, vw1, _mm512_loadu_ps(o1 + d)));
+        _mm512_storeu_ps(o2 + d, _mm512_fmadd_ps(vv, vw2, _mm512_loadu_ps(o2 + d)));
+        _mm512_storeu_ps(o3 + d, _mm512_fmadd_ps(vv, vw3, _mm512_loadu_ps(o3 + d)));
+    }
+    for (; d < n; ++d) {
+        const float vv = v[d];
+        o0[d] += w0 * vv;
+        o1[d] += w1 * vv;
+        o2[d] += w2 * vv;
+        o3[d] += w3 * vv;
+    }
+}
 #endif
 
 void rmsNormVectorInPlace(float *vec, const float *weight, size_t n, float eps) {
@@ -205,11 +272,110 @@ void gqaAttentionMixedBatch(const float *q_batch,
     const size_t q_dim = n_head * head_dim;
     const size_t kv_dim = n_head_kv * head_dim;
     const size_t n_rep = n_head / n_head_kv;
-    const size_t total_tasks = n_tok * n_head;
     size_t max_len = 1;
     for (size_t t = 0; t < n_tok; ++t) {
         max_len = std::max(max_len, items[t].pos + 1);
     }
+
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
+    // Group 4 Q-heads sharing the same KV head when enough (token, kv_head) tasks exist
+    // to saturate the worker pool, cutting KV-cache DRAM/L3 reads by 4x.
+    if (use_avx512f && n_rep == 4 && n_tok * n_head_kv >= 8) {
+        const size_t total_kv_tasks = n_tok * n_head_kv;
+        auto run_kv_tasks = [&](size_t begin, size_t end) {
+            thread_local std::vector<float> probs4;
+            if (probs4.size() < 4 * max_len) {
+                probs4.resize(4 * max_len);
+            }
+            float *p0 = probs4.data() + 0 * max_len;
+            float *p1 = probs4.data() + 1 * max_len;
+            float *p2 = probs4.data() + 2 * max_len;
+            float *p3 = probs4.data() + 3 * max_len;
+
+            for (size_t idx = begin; idx < end; ++idx) {
+                const size_t t = idx / n_head_kv;
+                const size_t kvh = idx % n_head_kv;
+                const BatchTokenInput &it = items[t];
+                const HunyuanKVCache &kv = *slot_kvs[it.slot_idx];
+                const size_t seq_len = it.pos + 1;
+                const size_t h_base = kvh * 4;
+                const float *q0 = q_batch + t * q_dim + (h_base + 0) * head_dim;
+                const float *q1 = q_batch + t * q_dim + (h_base + 1) * head_dim;
+                const float *q2 = q_batch + t * q_dim + (h_base + 2) * head_dim;
+                const float *q3 = q_batch + t * q_dim + (h_base + 3) * head_dim;
+                const size_t kvh_off = kvh * head_dim;
+                const size_t layer_kv_base = layer * kv.max_seq;
+
+                float m0 = -std::numeric_limits<float>::infinity();
+                float m1 = -std::numeric_limits<float>::infinity();
+                float m2 = -std::numeric_limits<float>::infinity();
+                float m3 = -std::numeric_limits<float>::infinity();
+                for (size_t p = 0; p < seq_len; ++p) {
+                    const float *kh = kv.k_buf.data() + (layer_kv_base + p) * kv_dim + kvh_off;
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    dotProduct4Avx512F(q0, q1, q2, q3, kh, head_dim, s0, s1, s2, s3);
+                    s0 *= kq_scale;
+                    s1 *= kq_scale;
+                    s2 *= kq_scale;
+                    s3 *= kq_scale;
+                    p0[p] = s0;
+                    p1[p] = s1;
+                    p2[p] = s2;
+                    p3[p] = s3;
+                    m0 = std::max(m0, s0);
+                    m1 = std::max(m1, s1);
+                    m2 = std::max(m2, s2);
+                    m3 = std::max(m3, s3);
+                }
+
+                float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+                for (size_t p = 0; p < seq_len; ++p) {
+                    const float e0 = std::exp(p0[p] - m0);
+                    const float e1 = std::exp(p1[p] - m1);
+                    const float e2 = std::exp(p2[p] - m2);
+                    const float e3 = std::exp(p3[p] - m3);
+                    p0[p] = e0;
+                    p1[p] = e1;
+                    p2[p] = e2;
+                    p3[p] = e3;
+                    sum0 += e0;
+                    sum1 += e1;
+                    sum2 += e2;
+                    sum3 += e3;
+                }
+                const float inv0 = (sum0 > 0.0f) ? (1.0f / sum0) : 0.0f;
+                const float inv1 = (sum1 > 0.0f) ? (1.0f / sum1) : 0.0f;
+                const float inv2 = (sum2 > 0.0f) ? (1.0f / sum2) : 0.0f;
+                const float inv3 = (sum3 > 0.0f) ? (1.0f / sum3) : 0.0f;
+                for (size_t p = 0; p < seq_len; ++p) {
+                    p0[p] *= inv0;
+                    p1[p] *= inv1;
+                    p2[p] *= inv2;
+                    p3[p] *= inv3;
+                }
+
+                float *o0 = attn_batch + t * q_dim + (h_base + 0) * head_dim;
+                float *o1 = attn_batch + t * q_dim + (h_base + 1) * head_dim;
+                float *o2 = attn_batch + t * q_dim + (h_base + 2) * head_dim;
+                float *o3 = attn_batch + t * q_dim + (h_base + 3) * head_dim;
+                std::memset(o0, 0, 4 * head_dim * sizeof(float));
+                for (size_t p = 0; p < seq_len; ++p) {
+                    const float *vh = kv.v_buf.data() + (layer_kv_base + p) * kv_dim + kvh_off;
+                    accumScaled4Avx512F(o0, o1, o2, o3, vh, p0[p], p1[p], p2[p], p3[p], head_dim);
+                }
+            }
+        };
+        if (pool) {
+            pool->parallelFor(total_kv_tasks, run_kv_tasks);
+        } else {
+            run_kv_tasks(0, total_kv_tasks);
+        }
+        return;
+    }
+#endif
+
+    const size_t total_tasks = n_tok * n_head;
 
     auto run_tasks = [&](size_t begin, size_t end) {
         thread_local std::vector<float> probs;
@@ -890,9 +1056,8 @@ bool HunyuanDenseModel::stepBatch(const BatchTokenInput *items,
                 }
             }
         } else {
-            gemmQ2_0CRepacked(lw.wq, acts_embd, n_tok, q_batch, q_dim, pool_.get());
-            gemmQ2_0CRepacked(lw.wk, acts_embd, n_tok, k_batch, kv_dim, pool_.get());
-            gemmQ2_0CRepacked(lw.wv, acts_embd, n_tok, v_batch, kv_dim, pool_.get());
+            fusedBatchQkvQ2_0C(lw.wq, lw.wk, lw.wv, acts_embd, n_tok, q_batch, q_dim, k_batch,
+                               kv_dim, v_batch, kv_dim, pool_.get());
         }
         if (prof) prof->qkv_ms += elapsedMs(t0);
 
@@ -947,18 +1112,18 @@ bool HunyuanDenseModel::stepBatch(const BatchTokenInput *items,
                                       proj_batch + off * n_embd, n_embd, pool_.get());
                 }
             }
-        } else {
-            gemmQ2_0CRepacked(lw.wo, acts_embd, n_tok, proj_batch, n_embd, pool_.get());
-        }
-        run_tokens(n_tok, [&](size_t begin, size_t end) {
-            for (size_t t = begin; t < end; ++t) {
-                float *h_t = h_batch + t * n_embd;
-                const float *p_t = proj_batch + t * n_embd;
-                for (size_t i = 0; i < n_embd; ++i) {
-                    h_t[i] += p_t[i];
+            run_tokens(n_tok, [&](size_t begin, size_t end) {
+                for (size_t t = begin; t < end; ++t) {
+                    float *h_t = h_batch + t * n_embd;
+                    const float *p_t = proj_batch + t * n_embd;
+                    for (size_t i = 0; i < n_embd; ++i) {
+                        h_t[i] += p_t[i];
+                    }
                 }
-            }
-        });
+            });
+        } else {
+            gemmQ2_0CRepackedAccum(lw.wo, acts_embd, n_tok, h_batch, n_embd, pool_.get());
+        }
         if (prof) prof->wo_ms += elapsedMs(t3);
 
         const auto t4 = Clock::now();
@@ -1012,21 +1177,26 @@ bool HunyuanDenseModel::stepBatch(const BatchTokenInput *items,
                 }
                 cpu_tail.get();
             }
-        } else {
-            gemmQ2_0CRepacked(lw.w_gate, acts_embd, n_tok, gate_batch, n_ff, pool_.get());
-            gemmQ2_0CRepacked(lw.w_up, acts_embd, n_tok, up_batch, n_ff, pool_.get());
-        }
-        run_tokens(n_tok, [&](size_t begin, size_t end) {
-            for (size_t t = begin; t < end; ++t) {
-                float *gt = gate_batch + t * n_ff;
-                float *ut = up_batch + t * n_ff;
-                for (size_t i = 0; i < n_ff; ++i) {
-                    const float g = gt[i];
-                    ut[i] = (g / (1.0f + std::exp(-g))) * ut[i];
+            run_tokens(n_tok, [&](size_t begin, size_t end) {
+                for (size_t t = begin; t < end; ++t) {
+                    float *gt = gate_batch + t * n_ff;
+                    float *ut = up_batch + t * n_ff;
+                    for (size_t i = 0; i < n_ff; ++i) {
+                        const float g = gt[i];
+                        ut[i] = (g / (1.0f + std::exp(-g))) * ut[i];
+                    }
+                    quantizeActivationQ256(ut, n_ff, acts_ff[t]);
                 }
-                quantizeActivationQ256(ut, n_ff, acts_ff[t]);
-            }
-        });
+            });
+        } else {
+            fusedBatchSwigluMlpQ2_0C(lw.w_gate, lw.w_up, acts_embd, n_tok, up_batch, n_ff,
+                                     pool_.get());
+            run_tokens(n_tok, [&](size_t begin, size_t end) {
+                for (size_t t = begin; t < end; ++t) {
+                    quantizeActivationQ256(up_batch + t * n_ff, n_ff, acts_ff[t]);
+                }
+            });
+        }
         const bool use_npu_down_layer =
             use_npu && !lw.npu_down_ptrs.empty() && npu_down_chunk_count_ > 0;
         const size_t n_down_chunks =
@@ -1097,16 +1267,7 @@ bool HunyuanDenseModel::stepBatch(const BatchTokenInput *items,
                 }
             });
         } else {
-            gemmQ2_0CRepacked(lw.w_down, acts_ff, n_tok, proj_batch, n_embd, pool_.get());
-            run_tokens(n_tok, [&](size_t begin, size_t end) {
-                for (size_t t = begin; t < end; ++t) {
-                    float *h_t = h_batch + t * n_embd;
-                    const float *p_t = proj_batch + t * n_embd;
-                    for (size_t i = 0; i < n_embd; ++i) {
-                        h_t[i] += p_t[i];
-                    }
-                }
-            });
+            gemmQ2_0CRepackedAccum(lw.w_down, acts_ff, n_tok, h_batch, n_embd, pool_.get());
         }
         if (prof) prof->mlp_ms += elapsedMs(t4);
     }

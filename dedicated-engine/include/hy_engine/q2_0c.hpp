@@ -114,6 +114,39 @@ void gemmQ2_0CRepacked(const RepackedQ2_0CMatrix &w,
                        size_t out_stride,
                        WorkerPool *pool = nullptr);
 
+/// Batched GEMM over `n_tokens` quantized activation vectors (`acts[0..n_tokens)`),
+/// reading each repacked weight row once and accumulating `out[t * out_stride + r] += ...`.
+void gemmQ2_0CRepackedAccum(const RepackedQ2_0CMatrix &w,
+                            const QuantizedActivation *acts,
+                            size_t n_tokens,
+                            float *out,
+                            size_t out_stride,
+                            WorkerPool *pool = nullptr);
+
+/// Fused batched QKV projections sharing one panel pack and one WorkerPool barrier.
+void fusedBatchQkvQ2_0C(const RepackedQ2_0CMatrix &wq,
+                        const RepackedQ2_0CMatrix &wk,
+                        const RepackedQ2_0CMatrix &wv,
+                        const QuantizedActivation *acts,
+                        size_t n_tokens,
+                        float *q_out,
+                        size_t q_stride,
+                        float *k_out,
+                        size_t k_stride,
+                        float *v_out,
+                        size_t v_stride,
+                        WorkerPool *pool = nullptr);
+
+/// Fused batched Gate/Up projections + SwiGLU activation (`silu(gate) * up`) into `up_out`,
+/// sharing one panel pack, one WorkerPool barrier, and L1-resident gate scratch.
+void fusedBatchSwigluMlpQ2_0C(const RepackedQ2_0CMatrix &w_gate,
+                              const RepackedQ2_0CMatrix &w_up,
+                              const QuantizedActivation *acts,
+                              size_t n_tokens,
+                              float *up_out,
+                              size_t up_stride,
+                              WorkerPool *pool = nullptr);
+
 /// Row-range and optional K-tile-range variant of `gemmQ2_0CRepacked` computing
 /// `[row_begin, row_begin + row_count)` across 256-element K-tiles `[col_tile_begin, col_tile_end)`
 /// into `out[t * out_stride + row]` for heterogeneous CPU+NPU execution.

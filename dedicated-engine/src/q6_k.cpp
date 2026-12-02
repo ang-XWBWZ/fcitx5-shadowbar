@@ -378,6 +378,7 @@ inline int32_t repackedQ6KBlockDot##SUFFIX(const uint8_t *blk_qs,               
 __attribute__((target(TARGET_STR)))                                                            \
 void gemvRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                                 \
                                    const QuantizedActivation &act,                             \
+                                   const int16_t *bsums_buf,                                   \
                                    float *y,                                                   \
                                    size_t row_begin,                                           \
                                    size_t row_end) {                                           \
@@ -388,18 +389,6 @@ void gemvRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                  
     const __m512i mc0 = _mm512_set1_epi8(static_cast<char>(0xC0));                             \
     const __m512i perm_lo = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3); \
     const __m512i perm_hi = _mm512_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7); \
-                                                                                               \
-    alignas(64) int16_t bsums_buf[4096 / 16];                                                  \
-    const size_t total_sub16 = act.n_cols / 16;                                                \
-    assert(total_sub16 <= sizeof(bsums_buf) / sizeof(bsums_buf[0]));                           \
-    for (size_t g = 0; g < total_sub16; ++g) {                                                 \
-        const int8_t *xp = act.q.data() + g * 16;                                              \
-        int16_t s = 0;                                                                         \
-        for (int k = 0; k < 16; ++k) {                                                         \
-            s = static_cast<int16_t>(s + xp[k]);                                               \
-        }                                                                                      \
-        bsums_buf[g] = s;                                                                      \
-    }                                                                                          \
                                                                                                \
     const size_t r_qbytes = nb * 192;                                                          \
     size_t r = row_begin;                                                                      \
@@ -588,13 +577,14 @@ inline __m512i q6kBlockWeightedU##SUFFIX(const int8_t *xq,                      
 __attribute__((target(TARGET_STR)))                                                            \
 void gemmRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                                 \
                                    const QuantizedActivation *acts,                            \
+                                   const int16_t *all_bsums,                                   \
+                                   size_t bsum_stride,                                         \
                                    size_t n_tokens,                                            \
                                    float *out,                                                 \
                                    size_t out_stride,                                          \
                                    size_t row_begin,                                           \
                                    size_t row_end) {                                           \
     const size_t nb = w.blocks_per_row;                                                        \
-    const size_t total_sub16 = w.n_cols / 16;                                                  \
     const __m512i m0f = _mm512_set1_epi8(0x0F);                                                \
     const __m512i m03 = _mm512_set1_epi8(0x03);                                                \
     const __m512i m0c = _mm512_set1_epi8(0x0C);                                                \
@@ -605,34 +595,27 @@ void gemmRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                  
     const __m128i k32 = _mm_set1_epi32(32);                                                    \
                                                                                                \
     constexpr size_t kMaxB = 32;                                                               \
-    alignas(64) int16_t bsums[kMaxB][4096 / 16];                                               \
     const size_t r_qbytes = nb * 192;                                                          \
                                                                                                \
     for (size_t tb = 0; tb < n_tokens; tb += kMaxB) {                                          \
         const size_t b_cnt = std::min(kMaxB, n_tokens - tb);                                   \
-        for (size_t k = 0; k < b_cnt; ++k) {                                                   \
-            const QuantizedActivation &act = acts[tb + k];                                     \
-            for (size_t g = 0; g < total_sub16; ++g) {                                         \
-                const int8_t *xp = act.q.data() + g * 16;                                      \
-                int16_t s = 0;                                                                 \
-                for (int j = 0; j < 16; ++j) {                                                 \
-                    s = static_cast<int16_t>(s + xp[j]);                                       \
-                }                                                                              \
-                bsums[k][g] = s;                                                               \
-            }                                                                                  \
-        }                                                                                      \
+        const int16_t *bsums_base = all_bsums + tb * bsum_stride;                              \
                                                                                                \
         for (size_t r = row_begin; r < row_end; ++r) {                                         \
             const uint8_t *qr = w.packed_qs.data() + r * r_qbytes;                             \
             const float *dr = w.block_scales.data() + r * nb;                                  \
             const int8_t *sr = w.sub_scales.data() + r * nb * 16;                              \
-            if (r + 4 < row_end) {                                                             \
-                _mm_prefetch(reinterpret_cast<const char *>(w.packed_qs.data() + (r + 4) * r_qbytes), \
-                             _MM_HINT_T0);                                                     \
-            }                                                                                  \
             alignas(16) float acc[kMaxB] = {};                                                 \
             for (size_t i = 0; i < nb; ++i) {                                                  \
                 const uint8_t *blk_qs = qr + i * 192;                                          \
+                if (r + 2 < row_end) {                                                         \
+                    _mm_prefetch(reinterpret_cast<const char *>(blk_qs + 2 * r_qbytes),        \
+                                 _MM_HINT_T0);                                                 \
+                    _mm_prefetch(reinterpret_cast<const char *>(blk_qs + 2 * r_qbytes + 64),   \
+                                 _MM_HINT_T0);                                                 \
+                    _mm_prefetch(reinterpret_cast<const char *>(blk_qs + 2 * r_qbytes + 128),  \
+                                 _MM_HINT_T0);                                                 \
+                }                                                                              \
                 const int8_t *sc = sr + i * 16;                                                \
                 const __m512i ql0 = _mm512_load_si512(blk_qs + 0);                             \
                 const __m512i ql1 = _mm512_load_si512(blk_qs + 64);                            \
@@ -671,10 +654,10 @@ void gemmRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                  
                         q6kBlockWeightedU##SUFFIX(acts[tb + k + 2].q.data() + xoff, u0, u1, u2, u3, w0, w1, w2, w3), \
                         q6kBlockWeightedU##SUFFIX(acts[tb + k + 3].q.data() + xoff, u0, u1, u2, u3, w0, w1, w2, w3)); \
                     const __m128i sb4 = q6kHsum4Madd256(                                      \
-                        _mm256_madd_epi16(sc_16, _mm256_load_si256(reinterpret_cast<const __m256i *>(bsums[k + 0] + i * 16))), \
-                        _mm256_madd_epi16(sc_16, _mm256_load_si256(reinterpret_cast<const __m256i *>(bsums[k + 1] + i * 16))), \
-                        _mm256_madd_epi16(sc_16, _mm256_load_si256(reinterpret_cast<const __m256i *>(bsums[k + 2] + i * 16))), \
-                        _mm256_madd_epi16(sc_16, _mm256_load_si256(reinterpret_cast<const __m256i *>(bsums[k + 3] + i * 16)))); \
+                        _mm256_madd_epi16(sc_16, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bsums_base + (k + 0) * bsum_stride + i * 16))), \
+                        _mm256_madd_epi16(sc_16, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bsums_base + (k + 1) * bsum_stride + i * 16))), \
+                        _mm256_madd_epi16(sc_16, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bsums_base + (k + 2) * bsum_stride + i * 16))), \
+                        _mm256_madd_epi16(sc_16, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bsums_base + (k + 3) * bsum_stride + i * 16)))); \
                     const __m128i dot4 = _mm_sub_epi32(su4, _mm_mullo_epi32(k32, sb4));        \
                     const __m128 dx4 = _mm_set_ps(                                             \
                         acts[tb + k + 3].group_scales.data()[i] * d_block,                     \
@@ -691,8 +674,8 @@ void gemmRepackedQ6KRange##SUFFIX(const RepackedQ6_KMatrix &w,                  
                     const int32_t sum_u = _mm512_reduce_add_epi32(                             \
                         q6kBlockWeightedU##SUFFIX(xq, u0, u1, u2, u3, w0, w1, w2, w3));        \
                                                                                                \
-                    const __m256i bs_vec = _mm256_load_si256(                                  \
-                        reinterpret_cast<const __m256i *>(bsums[k] + i * 16));                 \
+                    const __m256i bs_vec = _mm256_loadu_si256(                                 \
+                        reinterpret_cast<const __m256i *>(bsums_base + k * bsum_stride + i * 16)); \
                     const __m256i sb_32 = _mm256_madd_epi16(sc_16, bs_vec);                    \
                     const __m128i sb_128 = _mm_add_epi32(                                      \
                         _mm256_castsi256_si128(sb_32), _mm256_extracti128_si256(sb_32, 1));    \
@@ -773,6 +756,17 @@ bool hasAvx512BwQ6K() {
     const IsaLevel l = isaLevel();
     if (l == IsaLevel::Scalar || l == IsaLevel::Vnni) return false;
     return hw;
+}
+
+void computeActBsums16(const QuantizedActivation &act, int16_t *out, size_t total_sub16) {
+    for (size_t g = 0; g < total_sub16; ++g) {
+        const int8_t *xp = act.q.data() + g * 16;
+        int16_t s = 0;
+        for (int k = 0; k < 16; ++k) {
+            s = static_cast<int16_t>(s + xp[k]);
+        }
+        out[g] = s;
+    }
 }
 
 } // namespace
@@ -875,16 +869,21 @@ void gemvRepackedQ6_KQ256(const RepackedQ6_KMatrix &w,
                           float *y,
                           WorkerPool *pool) {
     assert(w.n_cols == act.n_cols);
+    const size_t total_sub16 = act.n_cols / 16;
+    alignas(64) int16_t bsums_buf[4096 / 16];
+    if (act.n_cols <= 4096) {
+        computeActBsums16(act, bsums_buf, total_sub16);
+    }
     auto run_range = [&](size_t begin, size_t end) {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
         if (act.n_cols <= 4096) {
             if (hasAvx512VnniQ6K()) {
-                gemvRepackedQ6KRangeAvx512Vnni(w, act, y, begin, end);
+                gemvRepackedQ6KRangeAvx512Vnni(w, act, bsums_buf, y, begin, end);
                 return;
             }
             if (hasAvx512BwQ6K()) {
-                gemvRepackedQ6KRangeAvx512Bw(w, act, y, begin, end);
+                gemvRepackedQ6KRangeAvx512Bw(w, act, bsums_buf, y, begin, end);
                 return;
             }
         }
@@ -913,16 +912,35 @@ void gemmRepackedQ6_KQ256(const RepackedQ6_KMatrix &w,
         return;
     }
     assert(w.n_cols == acts[0].n_cols);
+    const size_t total_sub16 = w.n_cols / 16;
+    thread_local std::vector<int16_t> tls_bsums;
+    int16_t *all_bsums = nullptr;
+    if (w.n_cols <= 4096) {
+        tls_bsums.resize(n_tokens * total_sub16);
+        all_bsums = tls_bsums.data();
+        auto fill_bsums = [&](size_t begin, size_t end) {
+            for (size_t k = begin; k < end; ++k) {
+                computeActBsums16(acts[k], all_bsums + k * total_sub16, total_sub16);
+            }
+        };
+        if (pool && n_tokens >= 4) {
+            pool->parallelFor(n_tokens, fill_bsums);
+        } else {
+            fill_bsums(0, n_tokens);
+        }
+    }
     auto run_range = [&](size_t begin, size_t end) {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
         if (w.n_cols <= 4096) {
             if (hasAvx512VnniQ6K()) {
-                gemmRepackedQ6KRangeAvx512Vnni(w, acts, n_tokens, out, out_stride, begin, end);
+                gemmRepackedQ6KRangeAvx512Vnni(
+                    w, acts, all_bsums, total_sub16, n_tokens, out, out_stride, begin, end);
                 return;
             }
             if (hasAvx512BwQ6K()) {
-                gemmRepackedQ6KRangeAvx512Bw(w, acts, n_tokens, out, out_stride, begin, end);
+                gemmRepackedQ6KRangeAvx512Bw(
+                    w, acts, all_bsums, total_sub16, n_tokens, out, out_stride, begin, end);
                 return;
             }
         }
@@ -934,6 +952,17 @@ void gemmRepackedQ6_KQ256(const RepackedQ6_KMatrix &w,
         pool->parallelFor(w.n_rows, run_range);
     } else {
         run_range(0, w.n_rows);
+    }
+}
+
+void computeActBsums16(const QuantizedActivation &act, int16_t *out, size_t total_sub16) {
+    for (size_t g = 0; g < total_sub16; ++g) {
+        const int8_t *xp = act.q.data() + g * 16;
+        int16_t s = 0;
+        for (int k = 0; k < 16; ++k) {
+            s = static_cast<int16_t>(s + xp[k]);
+        }
+        out[g] = s;
     }
 }
 

@@ -17,6 +17,10 @@ All notable changes to **fcitx5-shadowbar** are documented in this file.
 
 - The HTTP engine now honors `repeat_penalty` (aka `repetition_penalty`), `presence_penalty` and `frequency_penalty` from the request over a 64-token recent window, so gateway/ShadowBar traffic that relied on these (e.g. `repeat_penalty=1.05`) behaves like the `llama-server` path instead of silently ignoring them.
 
+### Performance (`dedicated-engine/`)
+
+- Merged the register-specialized Q2_0C/Q6_K GEMM/GEMV microkernels and thread-pool changes into the main `dedicated-engine/`, improving pure-CPU throughput by ~28% (16×48 concurrent: 220 tok/s gen / 447 tok/s total on Ryzen AI 9 H 365) and cutting c32 latency ~21% vs the previous baseline. VNNI and AVX-512BW paths both benefit.
+
 ## [0.1.6] - 2026-12-01
 
 ### Out-of-the-Box 2-bit Engine Release, Skylake AVX-512BW & Auto XDNA2 NPU Offload

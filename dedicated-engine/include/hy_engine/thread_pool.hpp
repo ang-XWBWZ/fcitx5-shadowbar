@@ -37,12 +37,15 @@ private:
     const std::function<void(size_t, size_t)> *current_fn_ = nullptr;
     size_t current_items_ = 0;
     size_t current_chunk_ = 64;
-    std::atomic<size_t> next_item_{0};
-    std::atomic<uint64_t> generation_{0};
-    std::atomic<size_t> active_remaining_{0};
-    std::atomic<size_t> sleeping_workers_{0};
-    std::atomic<bool> done_waiting_{false};
-    std::atomic<bool> stop_{false};
+
+    // Separate hot atomics onto distinct 64B cache lines to prevent false sharing
+    // across worker threads during dynamic work-stealing and barrier completion.
+    alignas(64) std::atomic<size_t> next_item_{0};
+    alignas(64) std::atomic<uint64_t> generation_{0};
+    alignas(64) std::atomic<size_t> active_remaining_{0};
+    alignas(64) std::atomic<size_t> sleeping_workers_{0};
+    alignas(64) std::atomic<bool> done_waiting_{false};
+    alignas(64) std::atomic<bool> stop_{false};
 };
 
 } // namespace shadowbar::hy_engine
