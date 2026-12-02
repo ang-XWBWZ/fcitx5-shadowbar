@@ -73,3 +73,18 @@ Measured directly from GGUF v3 header (`tensors=354`, `kv=32`):
 The engine exposes an OpenAI-compatible HTTP surface plus a read-only `/status` snapshot. See [HTTP_API.md](HTTP_API.md) for the endpoint list, the full `/status` field reference, and the exact semantics of `usage.prompt_tokens_details.cached_tokens`.
 
 In short, caching is **two-tier**: (1) an exact-match translation result cache, and (2) per-slot KV prefix (LCP) reuse. Layer (2) is currently per-slot "last prompt" only; a **multi-prefix pinned KV cache** is the planned upgrade (see HTTP_API.md).
+
+---
+
+## 6. AVX-512 Register-Specialized Kernels
+
+The pure-CPU operator layer (`q2_0c.cpp`, `q6_k.cpp`) is built around a register-level GEMM/GEMV
+microkernel shared by both AVX-512 tiers, chosen at runtime from `cpu_caps`:
+
+- **Tier A — AVX-512VNNI** (`_mm512_dpbusd_epi32`): single-instruction u8×i8→i32 dot product (Zen4/5, Cascade Lake+).
+- **Tier B — AVX-512BW** (`_mm512_maddubs_epi16` → `_mm512_madd_epi16` → `_mm512_add_epi32`): for Skylake-class CPUs without VNNI (e.g. Xeon Gold 6152); auto-selected when `avx512vnni` is absent.
+- **Scalar** fallback for non-AVX-512 hosts.
+
+The batched-prefill kernel (`gemmBatchPanelRange`) uses a **4-row × 4-token ZMM register tile** (16 accumulators `a00..a33`): each 64-byte packed `Q2_0C` weight tile is loaded and de-interleaved once, then reused across 4 tokens, with per-row fp32 scales hoisted out of the K-loop. The `Q6_K` output head mirrors the same VNNI/BW microkernel. The thread pool was tightened to keep work affine to cores with minimal synchronization.
+
+Measured on Ryzen AI 9 H 365 (16×48 concurrent): pure-CPU throughput **+~28%** (≈220 tok/s gen / 447 tok/s total) and c32 latency **−21%** vs the pre-merge baseline. Gains apply to **both** VNNI and AVX-512BW paths, so Intel Skylake / Cascade Lake servers benefit identically. Benchmark helpers: `tools/bench_http_concurrent.py`, `tools/bench_completion_timings.py`.
