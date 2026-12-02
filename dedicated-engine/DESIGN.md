@@ -65,3 +65,11 @@ Measured directly from GGUF v3 header (`tensors=354`, `kv=32`):
 - **M2 (Full `hunyuan-dense` Forward Pass)**: Fixed-shape 32-layer transformer (`RMSNorm`, fused `QKV`, `QK-Norm + RoPE`, 4:1 GQA KV cache, fused SwiGLU MLP, `Q6_K` tied logit matvec) verified token-for-token against `llama-server`.
 - **M3 (Sidecar Server & Translation Prefix Cache)**: GPT-2 BPE tokenizer, sampling (`top_k=20`, `top_p=0.8`, `temp=0.7`), SSE `/v1/chat/completions`, and prefix KV snapshot cache.
 - **M4 (Opt-in Integration + Vulkan RDNA3.5 Shaders)**: Add opt-in engine toggle in ShadowBar settings (keeping `llama-server` intact) and optional custom Vulkan `Q2_0C` subgroup/shared-LUT compute shaders for Radeon 880M.
+
+---
+
+## 5. HTTP API, Monitoring & Caching
+
+The engine exposes an OpenAI-compatible HTTP surface plus a read-only `/status` snapshot. See [HTTP_API.md](HTTP_API.md) for the endpoint list, the full `/status` field reference, and the exact semantics of `usage.prompt_tokens_details.cached_tokens`.
+
+In short, caching is **two-tier**: (1) an exact-match translation result cache, and (2) per-slot KV prefix (LCP) reuse. Layer (2) is currently per-slot "last prompt" only; a **multi-prefix pinned KV cache** is the planned upgrade (see HTTP_API.md).
