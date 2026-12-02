@@ -95,6 +95,49 @@ int main(int argc, char **argv) {
     assert(resolvedTyRuntimeBackend(mode_cfg, "custom") == "auto");
     assert(defaultDedicatedEngineInstallPath().endsWith("/bin/shadowbar-hy-engine"));
 
+    {
+        QTemporaryDir setup_dir;
+        assert(setup_dir.isValid());
+        const QString fake_ded = setup_dir.filePath("shadowbar-hy-engine");
+        const QString fake_model = setup_dir.filePath("Hy-MT2-1.8B-2Bit.gguf");
+
+        shadowbar::ShadowConfig scfg;
+        scfg.hymt_engine_mode = "dedicated";
+        scfg.hymt_dedicated_engine_path = fake_ded.toStdString();
+        scfg.hymt_model_2bit_path = fake_model.toStdString();
+        assert(determineTyPopupSetupAction(scfg, "2bit") ==
+               TyPopupSetupAction::DownloadDedicatedEngine);
+
+        // Even if engine_mode was "general" with no llama-server, 2bit popup setup
+        // points to downloading the dedicated 2bit engine (shadowbar-hy-engine).
+        scfg.hymt_engine_mode = "general";
+        scfg.hymt_server_path = setup_dir.filePath("missing-llama-server").toStdString();
+        assert(determineTyPopupSetupAction(scfg, "2bit") ==
+               TyPopupSetupAction::DownloadDedicatedEngine);
+
+        scfg.hymt_engine_mode = "dedicated";
+        QFile eng_f(fake_ded);
+        assert(eng_f.open(QIODevice::WriteOnly));
+        eng_f.write("#!/bin/sh\n");
+        eng_f.close();
+        assert(eng_f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                    QFileDevice::ExeOwner));
+        assert(determineTyPopupSetupAction(scfg, "2bit") ==
+               TyPopupSetupAction::Download2BitModel);
+
+        QFile mdl_f(fake_model);
+        assert(mdl_f.open(QIODevice::WriteOnly));
+        assert(mdl_f.resize(11LL * 1024 * 1024));
+        mdl_f.close();
+        assert(determineTyPopupSetupAction(scfg, "2bit") ==
+               TyPopupSetupAction::None);
+
+        assert(determineTyPopupSetupAction(scfg, "custom") ==
+               TyPopupSetupAction::ConfigureCustomModel);
+        assert(determineTyPopupSetupAction(scfg, "") ==
+               TyPopupSetupAction::None);
+    }
+
     const QStringList ded_args =
         buildDedicatedEngineArgs("/tmp/m.gguf", 18081, 8, 4096);
     assert(ded_args == QStringList({"--serve", "/tmp/m.gguf", "--port", "18081",

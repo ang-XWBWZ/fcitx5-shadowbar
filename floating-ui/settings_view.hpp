@@ -181,6 +181,7 @@ private:
     QComboBox *ty_mirror_combo_ = nullptr;
     QComboBox *ty_engine_mode_combo_ = nullptr;
     QComboBox *ty_backend_combo_ = nullptr;
+    QLineEdit *ty_dedicated_engine_path_edit_ = nullptr;
     QLineEdit *ty_server_path_edit_ = nullptr;
     QLineEdit *ty_model_2_edit_ = nullptr;
     QLineEdit *ty_model_custom_edit_ = nullptr;

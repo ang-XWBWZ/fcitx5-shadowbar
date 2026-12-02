@@ -152,6 +152,8 @@ private:
     void updateFloatingToggleShortcuts(const std::string &hotkey_str);
     std::pair<std::string, std::string> currentEffectiveDirection() const;
     void updateDirectionBadge();
+    void updateTyPopupSetupUi();
+    void onTyPopupSetupClicked();
 
     QString uiStateFilePath() const;
     void loadUiState();
@@ -176,6 +178,7 @@ private:
     std::unique_ptr<TyModelManager> ty_mgr_;
     bool waiting_ty_server_ = false;
     bool ty_translation_busy_ = false;
+    bool ty_popup_dl_pending_ = false;
     std::unique_ptr<FloatingOrb> orb_;
     std::unique_ptr<ClipboardMonitor> clip_monitor_;
 
@@ -212,6 +215,7 @@ private:
 
     QTextEdit *result_edit_ = nullptr;
     QLabel *status_label_ = nullptr;
+    QPushButton *ty_setup_btn_ = nullptr;
     QPushButton *reverse_btn_ = nullptr;
     QPushButton *copy_btn_ = nullptr;
     QPushButton *copy_close_btn_ = nullptr;

@@ -77,6 +77,18 @@ QString resolvedTyRuntimeBinary(const ShadowConfig &cfg, const QString &variant)
 /// Resolves active runtime backend mode (`"dedicated"` or `"auto"`/`"vulkan"`/`"cpu"`).
 QString resolvedTyRuntimeBackend(const ShadowConfig &cfg, const QString &variant);
 
+/// Popup auto-setup action recommended when local Hy-MT2 runtime or model is missing.
+enum class TyPopupSetupAction {
+    None,
+    DownloadDedicatedEngine,
+    Download2BitModel,
+    ConfigureCustomModel,
+};
+
+/// Determines what setup/download action the popup control card should offer for `variant`.
+TyPopupSetupAction determineTyPopupSetupAction(const ShadowConfig &cfg,
+                                             const QString &variant);
+
 /// Constructs validated CLI arguments for spawning local `llama-server`.
 QStringList buildTyServerArgs(const QString &model_path,
                               int port,

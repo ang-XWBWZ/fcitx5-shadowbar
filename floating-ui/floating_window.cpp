@@ -321,6 +321,69 @@ FloatingWindow::FloatingWindow(QWidget *parent)
                         status_label_->setText(
                             QString("⚠ 本地混元 Hy-MT2 启动失败: %1").arg(msg));
                     }
+                    updateTyPopupSetupUi();
+                }
+            });
+    connect(ty_mgr_.get(), &TyModelManager::downloadProgress, this,
+            [this](const QString &, int, const QString &detail) {
+                if (!ty_popup_dl_pending_) {
+                    return;
+                }
+                if (status_label_) {
+                    status_label_->setText(QString("⏳ %1").arg(detail));
+                }
+                updateTyPopupSetupUi();
+            });
+    connect(ty_mgr_.get(), &TyModelManager::downloadFinished, this,
+            [this](const QString &variant, bool ok, const QString &msg) {
+                if (!ty_popup_dl_pending_) {
+                    updateTyPopupSetupUi();
+                    return;
+                }
+                if (!ok) {
+                    ty_popup_dl_pending_ = false;
+                    if (status_label_) {
+                        status_label_->setText(QString("⚠ %1").arg(msg));
+                    }
+                    updateTyPopupSetupUi();
+                    return;
+                }
+                if (variant == QLatin1String("shadowbar-hy-engine")) {
+                    auto &mcfg = config_mgr_.mutableConfig();
+                    if (mcfg.hymt_engine_mode != "dedicated") {
+                        mcfg.hymt_engine_mode = "dedicated";
+                        config_mgr_.save();
+                    }
+                    if (settings_view_) {
+                        settings_view_->setConfig(mcfg);
+                    }
+                    if (determineTyPopupSetupAction(mcfg, QStringLiteral("2bit")) ==
+                        TyPopupSetupAction::Download2BitModel) {
+                        const QString mirror =
+                            QString::fromStdString(mcfg.hymt_mirror);
+                        const QString model_dest =
+                            resolvedTyModelPath(mcfg, QStringLiteral("2bit"));
+                        if (ty_mgr_->startDownload(QStringLiteral("2bit"), mirror,
+                                                   model_dest)) {
+                            if (status_label_) {
+                                status_label_->setText(
+                                    "✓ 2bit 专用引擎已就绪，正在自动下载 Hy-MT2 2bit 模型…");
+                            }
+                            updateTyPopupSetupUi();
+                            return;
+                        }
+                    }
+                }
+                ty_popup_dl_pending_ = false;
+                if (settings_view_) {
+                    settings_view_->setConfig(config_mgr_.config());
+                }
+                updateTyPopupSetupUi();
+                maybePrewarmLocalTyServer();
+                if (!source_edit_->toPlainText().trimmed().isEmpty()) {
+                    scheduleTranslation(true);
+                } else if (status_label_) {
+                    status_label_->setText("✓ 本地 2bit 引擎与模型已就绪，可直接翻译");
                 }
             });
     wheel_load_cooldown_.start();
@@ -635,6 +698,7 @@ QWidget *FloatingWindow::buildCardPage() {
                 }
                 notifyFcitxReload();
                 updateDirectionBadge();
+                updateTyPopupSetupUi();
                 maybePrewarmLocalTyServer();
             }
             scheduleTranslation(true);
@@ -814,6 +878,13 @@ QWidget *FloatingWindow::buildCardPage() {
     status_label_->setObjectName("SubtleStatus");
     status_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
+    ty_setup_btn_ = new QPushButton("⬇ 安装 2bit 引擎", page);
+    ty_setup_btn_->setObjectName("CompactButton");
+    ty_setup_btn_->setCursor(Qt::PointingHandCursor);
+    ty_setup_btn_->hide();
+    connect(ty_setup_btn_, &QPushButton::clicked, this,
+            &FloatingWindow::onTyPopupSetupClicked);
+
     reverse_btn_ = new QPushButton("⇅ 反向重译", page);
     reverse_btn_->setObjectName("SecondaryButton");
     reverse_btn_->setToolTip(
@@ -849,6 +920,7 @@ QWidget *FloatingWindow::buildCardPage() {
     size_grip_->setFixedSize(14, 14);
 
     footer->addWidget(status_label_, 1);
+    footer->addWidget(ty_setup_btn_);
     footer->addWidget(reverse_btn_);
     footer->addWidget(copy_btn_);
     footer->addWidget(copy_close_btn_);
@@ -1074,6 +1146,7 @@ void FloatingWindow::populatePresetCombo() {
     selectComboByData(preset_combo_,
                       QString::fromStdString(config_mgr_.config().active_preset));
     updating_combos_ = false;
+    updateTyPopupSetupUi();
 }
 
 void FloatingWindow::applyConfigToUi(const ShadowConfig &cfg) {
@@ -1493,6 +1566,7 @@ void FloatingWindow::returnToCardPage() {
         stack_->setCurrentWidget(card_page_);
         applyCurrentPageBounds(true);
         syncClipboardMonitorState();
+        updateTyPopupSetupUi();
         scheduleSaveUiState();
     }
 }
@@ -1596,6 +1670,117 @@ void FloatingWindow::maybePrewarmLocalTyServer() {
     }
     ensureTyServerWarm(cfg, ty_mgr_.get(),
                        inferTyVariantForPreset(*active, cfg.hymt_port));
+}
+
+void FloatingWindow::updateTyPopupSetupUi() {
+    if (!ty_setup_btn_) {
+        return;
+    }
+    if (ty_popup_dl_pending_ && ty_mgr_ && ty_mgr_->isDownloading()) {
+        ty_setup_btn_->setText("✕ 取消下载");
+        ty_setup_btn_->setToolTip("取消当前正在进行的引擎或模型下载");
+        ty_setup_btn_->show();
+        return;
+    }
+
+    const auto &cfg = config_mgr_.config();
+    std::string preset_id = cfg.active_preset;
+    if (preset_combo_ && preset_combo_->count() > 0 &&
+        !preset_combo_->currentData().toString().isEmpty()) {
+        preset_id = preset_combo_->currentData().toString().toStdString();
+    }
+    const Preset *active = cfg.findPreset(preset_id);
+    if (!active) {
+        ty_setup_btn_->hide();
+        return;
+    }
+
+    const QString ty_v = inferTyVariantForPreset(*active, cfg.hymt_port);
+    if (ty_v.isEmpty()) {
+        ty_setup_btn_->hide();
+        return;
+    }
+
+    switch (determineTyPopupSetupAction(cfg, ty_v)) {
+    case TyPopupSetupAction::DownloadDedicatedEngine:
+        ty_setup_btn_->setText("⬇ 安装 2bit 引擎");
+        ty_setup_btn_->setToolTip(
+            "一键下载安装专用 2bit 引擎 (shadowbar-hy-engine + XDNA2 NPU 固件)");
+        ty_setup_btn_->show();
+        break;
+    case TyPopupSetupAction::Download2BitModel:
+        ty_setup_btn_->setText("⬇ 下载 2bit 模型");
+        ty_setup_btn_->setToolTip(
+            "一键下载 Hy-MT2-1.8B-2Bit.gguf 本地翻译模型 (约 573 MB)");
+        ty_setup_btn_->show();
+        break;
+    case TyPopupSetupAction::ConfigureCustomModel:
+        ty_setup_btn_->setText("⚙ 配置本地模型");
+        ty_setup_btn_->setToolTip("打开设置配置自定义本地 GGUF 与引擎路径");
+        ty_setup_btn_->show();
+        break;
+    case TyPopupSetupAction::None:
+    default:
+        ty_setup_btn_->hide();
+        break;
+    }
+}
+
+void FloatingWindow::onTyPopupSetupClicked() {
+    if (!ty_mgr_) {
+        return;
+    }
+    if (ty_mgr_->isDownloading()) {
+        ty_mgr_->cancelDownload();
+        ty_popup_dl_pending_ = false;
+        updateTyPopupSetupUi();
+        return;
+    }
+
+    const auto &cfg = config_mgr_.config();
+    std::string preset_id = cfg.active_preset;
+    if (preset_combo_ && preset_combo_->count() > 0 &&
+        !preset_combo_->currentData().toString().isEmpty()) {
+        preset_id = preset_combo_->currentData().toString().toStdString();
+    }
+    const Preset *active = cfg.findPreset(preset_id);
+    const QString ty_v =
+        active ? inferTyVariantForPreset(*active, cfg.hymt_port)
+               : QStringLiteral("2bit");
+    const TyPopupSetupAction action = determineTyPopupSetupAction(cfg, ty_v);
+    const QString mirror = QString::fromStdString(cfg.hymt_mirror);
+
+    if (action == TyPopupSetupAction::DownloadDedicatedEngine) {
+        const QString custom_ded =
+            QString::fromStdString(cfg.hymt_dedicated_engine_path).trimmed();
+        const QString dest = custom_ded.isEmpty()
+                                 ? defaultDedicatedEngineInstallPath()
+                                 : custom_ded;
+        if (ty_mgr_->startEngineDownload(mirror, dest)) {
+            ty_popup_dl_pending_ = true;
+            if (status_label_) {
+                status_label_->setText(
+                    "⏳ 正在下载 2bit 专用引擎 (shadowbar-hy-engine)...");
+            }
+            updateTyPopupSetupUi();
+        }
+    } else if (action == TyPopupSetupAction::Download2BitModel) {
+        const QString model_dest =
+            resolvedTyModelPath(cfg, QStringLiteral("2bit"));
+        if (ty_mgr_->startDownload(QStringLiteral("2bit"), mirror, model_dest)) {
+            ty_popup_dl_pending_ = true;
+            if (status_label_) {
+                status_label_->setText(
+                    "⏳ 正在下载 Hy-MT2-1.8B 2bit 模型...");
+            }
+            updateTyPopupSetupUi();
+        }
+    } else if (action == TyPopupSetupAction::ConfigureCustomModel) {
+        showSettingsPage();
+        if (settings_view_) {
+            settings_view_->setCurrentTab(2);
+        }
+    }
 }
 
 void FloatingWindow::syncClipboardMonitorState() {
@@ -1928,6 +2113,7 @@ void FloatingWindow::pumpNextSegmentTranslation(bool immediate) {
                     status_label_->setText(
                         QString("⚠ %1").arg(ty_mgr_->statusMessage()));
                 }
+                updateTyPopupSetupUi();
                 return;
             }
             if (ty_mgr_->state() == TyModelManager::ServerState::Starting) {

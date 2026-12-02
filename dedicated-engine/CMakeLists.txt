@@ -30,6 +30,8 @@ add_executable(shadowbar-hy-engine
 target_link_libraries(shadowbar-hy-engine PRIVATE shadowbar_op_core)
 target_compile_options(shadowbar-hy-engine PRIVATE -Wall -Wextra -Wpedantic)
 
+include(GNUInstallDirs)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/npu/prebuilt")
     add_custom_command(TARGET shadowbar-hy-engine POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -37,7 +39,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/npu/prebuilt")
             "$<TARGET_FILE_DIR:shadowbar-hy-engine>/npu"
         COMMENT "Staging prebuilt XDNA2 NPU firmware artifacts alongside shadowbar-hy-engine"
     )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/npu/prebuilt/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/shadowbar/npu"
+    )
 endif()
+
+install(TARGETS shadowbar-hy-engine
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
 
 if(BUILD_TESTS)
     add_executable(test_dedicated_ops

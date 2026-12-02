@@ -244,6 +244,39 @@ QString resolvedTyRuntimeBackend(const ShadowConfig &cfg, const QString &variant
     return normalizeTyBackend(QString::fromStdString(cfg.hymt_backend));
 }
 
+TyPopupSetupAction determineTyPopupSetupAction(const ShadowConfig &cfg,
+                                             const QString &variant) {
+    if (variant.trimmed().isEmpty()) {
+        return TyPopupSetupAction::None;
+    }
+    const QString norm = normalizeTyVariant(variant);
+    if (norm == QLatin1String("custom")) {
+        const QString srv = resolvedTyServerBinary(cfg);
+        const QFileInfo sfi(srv);
+        const QString mdl = resolvedTyModelPath(cfg, norm);
+        const QFileInfo mfi(mdl);
+        if (srv.isEmpty() || !sfi.exists() || !sfi.isExecutable() ||
+            mdl.isEmpty() || !mfi.exists() || mfi.size() < (10LL * 1024 * 1024)) {
+            return TyPopupSetupAction::ConfigureCustomModel;
+        }
+        return TyPopupSetupAction::None;
+    }
+
+    const QString runtime_bin = resolvedTyRuntimeBinary(cfg, norm);
+    const QFileInfo rfi(runtime_bin);
+    if (runtime_bin.isEmpty() || !rfi.exists() || !rfi.isExecutable()) {
+        // Auto-download from popup always installs the dedicated 2bit engine (shadowbar-hy-engine).
+        return TyPopupSetupAction::DownloadDedicatedEngine;
+    }
+
+    const QString mdl = resolvedTyModelPath(cfg, norm);
+    const QFileInfo mfi(mdl);
+    if (mdl.isEmpty() || !mfi.exists() || mfi.size() < (10LL * 1024 * 1024)) {
+        return TyPopupSetupAction::Download2BitModel;
+    }
+    return TyPopupSetupAction::None;
+}
+
 QStringList buildTyServerArgs(const QString &model_path,
                               int port,
                               int threads,

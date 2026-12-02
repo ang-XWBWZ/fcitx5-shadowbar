@@ -5,16 +5,21 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${ROOT_DIR}/build"
 
 INSTALL_LLAMA_MODE="none"
-WITH_DEDICATED_ENGINE=0
+WITH_DEDICATED_ENGINE=1
 WITH_PREBUILT_ENGINE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-prebuilt-engine)
             WITH_PREBUILT_ENGINE=1
+            WITH_DEDICATED_ENGINE=0
             shift
             ;;
         --with-dedicated-engine)
             WITH_DEDICATED_ENGINE=1
+            shift
+            ;;
+        --without-dedicated-engine)
+            WITH_DEDICATED_ENGINE=0
             shift
             ;;
         --with-llama-server)
@@ -27,15 +32,16 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             cat <<EOF
-Usage: $0 [--with-prebuilt-engine | --with-dedicated-engine] [--with-llama-server | --build-llama-server]
+Usage: $0 [--with-prebuilt-engine | --with-dedicated-engine | --without-dedicated-engine] [--with-llama-server | --build-llama-server]
 
 Options:
-  --with-prebuilt-engine  Download & install the official 2bit engine (shadowbar-hy-engine +
-                          XDNA2 NPU firmware) from GitHub Releases into ~/.local/share/shadowbar/bin.
-  --with-dedicated-engine Build and install shadowbar-hy-engine (2bit Q2_0C + XDNA2 NPU) from source.
-  --with-llama-server     Also install optional general-purpose llama-server into
-                          ~/.local/share/shadowbar/bin/llama-server.
-  --build-llama-server    Compile general-purpose llama-server from source.
+  --with-prebuilt-engine     Download & install the prebuilt 2bit engine (shadowbar-hy-engine +
+                             XDNA2 NPU firmware) from GitHub Releases into ~/.local/share/shadowbar/bin.
+  --with-dedicated-engine    Build and install shadowbar-hy-engine (2bit Q2_0C + XDNA2 NPU) from source (default).
+  --without-dedicated-engine Skip building/installing shadowbar-hy-engine.
+  --with-llama-server        Also install optional general-purpose llama-server into
+                             ~/.local/share/shadowbar/bin/llama-server.
+  --build-llama-server       Compile general-purpose llama-server from source.
 EOF
             exit 0
             ;;
@@ -49,6 +55,8 @@ done
 CMAKE_ARGS=(-S "${ROOT_DIR}" -B "${BUILD_DIR}")
 if [[ "${WITH_DEDICATED_ENGINE}" -eq 1 ]]; then
     CMAKE_ARGS+=(-DCMAKE_BUILD_TYPE=Release -DBUILD_DEDICATED_ENGINE=ON)
+else
+    CMAKE_ARGS+=(-DBUILD_DEDICATED_ENGINE=OFF)
 fi
 cmake "${CMAKE_ARGS[@]}"
 cmake --build "${BUILD_DIR}" -j

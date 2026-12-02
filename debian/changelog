@@ -1,3 +1,12 @@
+fcitx5-shadowbar (0.1.7-1) unstable; urgency=medium
+
+  * Bundle dedicated 2-bit engine (`shadowbar-hy-engine` + XDNA2 NPU firmware)
+    across all `.deb` packages and install scripts, merge register-specialized
+    AVX-512 Q2_0C/Q6_K kernels (+~28% CPU), add `/status` & `cached_tokens`,
+    and wire popup control panel auto-download to `shadowbar-hy-engine`.
+
+ -- ang <ang-XWBWZ@users.noreply.github.com>  Wed, 02 Dec 2026 05:04:00 -0500
+
 fcitx5-shadowbar (0.1.6-1) unstable; urgency=medium
 
   * Publish working 2-bit Q2_0C engine (shadowbar-hy-engine) with bundled XDNA2

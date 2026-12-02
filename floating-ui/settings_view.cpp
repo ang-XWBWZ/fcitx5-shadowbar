@@ -1613,6 +1613,12 @@ void SettingsView::setTyModelManager(TyModelManager *manager) {
                 if (ty_dl_progress_ && !ok) {
                     ty_dl_progress_->setVisible(false);
                 }
+                if (ok && variant == QLatin1String("shadowbar-hy-engine") &&
+                    ty_engine_mode_combo_ &&
+                    selectedTyVariant() != QLatin1String("custom")) {
+                    selectComboByData(ty_engine_mode_combo_,
+                                      QStringLiteral("dedicated"));
+                }
                 refreshTyFileStatus();
                 if (footer_status_) {
                     footer_status_->setText(
@@ -1738,8 +1744,8 @@ QWidget *SettingsView::buildTyModelTab() {
     m_lay->addWidget(ty_dl_progress_);
     col->addWidget(model_group);
 
-    // 2. llama-server process control & preset wiring
-    auto *svc_group = new QGroupBox("本地 llama-server 推理服务与快捷接入", host);
+    // 2. Local Hy-MT2 inference service control & preset wiring
+    auto *svc_group = new QGroupBox("本地混元 Hy-MT2 推理服务与快捷接入", host);
     auto *s_lay = new QVBoxLayout(svc_group);
     s_lay->setSpacing(6);
 
@@ -1756,10 +1762,10 @@ QWidget *SettingsView::buildTyModelTab() {
             &SettingsView::refreshTyFileStatus);
     s_form->addRow("推理引擎:", ty_engine_mode_combo_);
 
-    auto *server_row = make_browse_row(
-        ty_server_path_edit_,
-        defaultTyServerInstallPath(),
-        "选择通用 llama-server 路径",
+    auto *ded_row = make_browse_row(
+        ty_dedicated_engine_path_edit_,
+        defaultDedicatedEngineInstallPath(),
+        "选择 shadowbar-hy-engine 路径",
         "All Files (*)");
     ty_download_engine_btn_ = new QPushButton("⬇ 下载引擎", svc_group);
     ty_download_engine_btn_->setObjectName("SecondaryButton");
@@ -1767,8 +1773,15 @@ QWidget *SettingsView::buildTyModelTab() {
         "自动从 GitHub Releases 下载并安装可直接运行 Hy-MT2-1.8B 2bit 的 shadowbar-hy-engine（含 NPU 固件）");
     connect(ty_download_engine_btn_, &QPushButton::clicked, this,
             &SettingsView::onTyDownloadEngineClicked);
-    server_row->addWidget(ty_download_engine_btn_);
-    s_form->addRow("llama-server:", server_row);
+    ded_row->addWidget(ty_download_engine_btn_);
+    s_form->addRow("2bit 专用引擎:", ded_row);
+
+    auto *server_row = make_browse_row(
+        ty_server_path_edit_,
+        defaultTyServerInstallPath(),
+        "选择通用 llama-server 路径",
+        "All Files (*)");
+    s_form->addRow("通用 llama-server:", server_row);
 
     auto *engine_info_label = new QLabel(
         tyEngineRequirementSummary() +
@@ -1784,7 +1797,7 @@ QWidget *SettingsView::buildTyModelTab() {
     rt_row->setSpacing(8);
     ty_port_spin_ = new QSpinBox(svc_group);
     ty_port_spin_->setRange(1024, 65535);
-    ty_port_spin_->setToolTip("本地 llama-server OpenAI 兼容端口 (默认 18081)");
+    ty_port_spin_->setToolTip("本地混元 Hy-MT2 OpenAI 兼容端口 (默认 18081)");
 
     ty_threads_spin_ = new QSpinBox(svc_group);
     ty_threads_spin_->setRange(0, 256);
@@ -1816,7 +1829,7 @@ QWidget *SettingsView::buildTyModelTab() {
     ty_idle_unload_spin_->setSpecialValueText("常驻不卸载");
     ty_idle_unload_spin_->setSuffix(" 分钟");
     ty_idle_unload_spin_->setToolTip(
-        "无翻译请求且本地推理槽位空闲达到该时长后，自动退出 llama-server 释放内存/显存；"
+        "无翻译请求且本地推理槽位空闲达到该时长后，自动退出本地推理引擎释放内存；"
         "下次打开弹窗或输入翻译时再按需拉起");
 
     bk_row->addWidget(ty_backend_combo_, 1);
@@ -1869,7 +1882,7 @@ QWidget *SettingsView::buildTyModelTab() {
     ty_log_view_->setReadOnly(true);
     ty_log_view_->setMaximumBlockCount(120);
     ty_log_view_->setFixedHeight(78);
-    ty_log_view_->setPlaceholderText("llama-server 启动与推理日志将显示在此处...");
+    ty_log_view_->setPlaceholderText("本地混元 Hy-MT2 引擎启动与推理日志将显示在此处...");
     s_lay->addWidget(ty_log_view_);
     col->addWidget(svc_group);
 
@@ -2005,6 +2018,8 @@ void SettingsView::loadTyFields() {
         ty_allow_api_wake_check_->setChecked(working_config_.hymt_allow_api_wake);
     }
 
+    ty_dedicated_engine_path_edit_->setText(
+        QString::fromStdString(working_config_.hymt_dedicated_engine_path));
     ty_server_path_edit_->setText(
         QString::fromStdString(working_config_.hymt_server_path));
     ty_model_2_edit_->setText(
@@ -2038,6 +2053,10 @@ void SettingsView::collectTyFields(ShadowConfig &cfg) const {
     cfg.hymt_auto_start = ty_auto_start_check_->isChecked();
     if (ty_allow_api_wake_check_) {
         cfg.hymt_allow_api_wake = ty_allow_api_wake_check_->isChecked();
+    }
+    if (ty_dedicated_engine_path_edit_) {
+        cfg.hymt_dedicated_engine_path =
+            ty_dedicated_engine_path_edit_->text().trimmed().toStdString();
     }
     cfg.hymt_server_path = ty_server_path_edit_->text().trimmed().toStdString();
     cfg.hymt_model_2bit_path = ty_model_2_edit_->text().trimmed().toStdString();

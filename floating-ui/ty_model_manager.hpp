@@ -20,7 +20,7 @@
 
 namespace shadowbar::floating_ui {
 
-/// Manages local `llama-server` process lifecycle and GGUF model/engine downloads for Hy-MT2.
+/// Manages local `shadowbar-hy-engine` / `llama-server` process lifecycle and GGUF model/engine downloads for Hy-MT2.
 class TyModelManager final : public QObject {
     Q_OBJECT
 
@@ -52,7 +52,7 @@ public:
                     int port,
                     const QString &backend_mode = {}) const;
 
-    /// Starts or switches managed `llama-server` unless already running identical config.
+    /// Starts or switches managed local inference engine (`shadowbar-hy-engine` or `llama-server`) unless already running identical config.
     bool startServer(const QString &binary_path,
                      const QString &variant,
                      const QString &model_path,
@@ -60,7 +60,7 @@ public:
                      int threads,
                      const QString &backend_mode = QStringLiteral("auto"));
 
-    /// Stops managed `llama-server` process cleanly.
+    /// Stops managed local inference engine cleanly.
     void stopServer();
 
     /// Triggers one asynchronous `/health` probe on `port`.
@@ -92,7 +92,7 @@ public:
                        const QString &mirror,
                        const QString &dest_path);
 
-    /// Downloads prebuilt `llama-server` archive from GitHub Releases and installs to `dest_bin_path`.
+    /// Downloads prebuilt `shadowbar-hy-engine` (2bit + NPU firmware) archive from GitHub Releases and installs to `dest_bin_path`.
     bool startEngineDownload(const QString &mirror,
                              const QString &dest_bin_path);
 

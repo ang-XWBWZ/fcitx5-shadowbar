@@ -60,7 +60,7 @@ jobs:
 
       - name: Configure and build (with tests)
         run: |
-          cmake -S . -B build -DBUILD_TESTS=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON -DBUILD_DEDICATED_ENGINE=ON
           cmake --build build -j
 
       - name: Run CTest suite
@@ -79,6 +79,8 @@ jobs:
           ls -lh dist/
           dpkg-deb -I dist/fcitx5-shadowbar_*.deb
           dpkg-deb -c dist/fcitx5-shadowbar_*.deb
+          dpkg-deb -c dist/fcitx5-shadowbar_*.deb | grep -q "bin/shadowbar-hy-engine"
+          dpkg-deb -c dist/fcitx5-shadowbar_*.deb | grep -q "share/shadowbar/npu"
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -129,6 +131,7 @@ jobs:
             cp -r build-dedicated/dedicated-engine/npu/. dist/npu/
           fi
           ldd dist/shadowbar-hy-engine
+          dist/shadowbar-hy-engine --help >/dev/null
           tar -C dist -czf dist/shadowbar-hy-engine-linux-amd64.tar.gz shadowbar-hy-engine $( [ -d dist/npu ] && echo npu )
           (cd dist && sha256sum shadowbar-hy-engine-linux-amd64.tar.gz > shadowbar-hy-engine-linux-amd64.tar.gz.sha256)
           ls -lh dist/
