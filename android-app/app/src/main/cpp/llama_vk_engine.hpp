@@ -73,6 +73,7 @@ private:
     int ctx_len_ = 2048;
     int threads_ = 4;
     int gpu_layers_ = 0;
+    std::vector<int32_t> cached_tokens_;
 
     std::atomic<uint64_t> req_count_{0};
     double last_prefill_ms_ = 0.0;

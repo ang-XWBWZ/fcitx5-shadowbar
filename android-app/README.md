@@ -12,8 +12,9 @@ GitHub 上的 `sjl623/llama.cpp`（commit `1e411d8`）将 GGUF 张量类型 ID `
 
 为此仓库在 [`patches/llama_q2_0c_vulkan.patch`](patches/llama_q2_0c_vulkan.patch) 中补全了原生支持（由 `prepare_third_party.sh` 自动应用）：
 1. **GGML 类型与无冲突兼容重映射**：注册 `GGML_TYPE_Q2_0C`（`QKQ2_0C=512`, `sizeof(block_q2_0c)=130`）；在 `gguf.cpp` 按相邻张量字节跨度与 `hunyuan` 架构识别旧版 `type=40` 并重映射为 `GGML_TYPE_Q2_0C`（不破坏真实 `NVFP4` 模型）。
-2. **CPU 参考与点积核**：在 `ggml-quants.c` / `ggml-cpu/` 实现 `quantize_row_q2_0c_ref`、`dequantize_row_q2_0c` 与 `ggml_vec_dot_q2_0c_q8_K`。
-3. **Vulkan Compute Shaders**：在 `ggml-vulkan` 补齐 `block_q2_0c`、`dequant_q2_0c.comp`、`get_rows_q2_0c`、`mul_mat_vec` 与 `mul_mm` (`(2*q-3)*d`) 着色器并编译为 SPIR-V。
+2. **CPU 参考与点积核**：在 `ggml-quants.c` / `ggml-cpu/` 实现 `quantize_row_q2_0c_ref`、`dequantize_row_q2_0c` 与 `ggml_vec_dot_q2_0c_q8_K`，并在 `src/llama-chat.cpp` 修复 `hunyuan-dense` 模板识别与渲染。
+3. **Vulkan Compute Shaders 与 Adreno/x86 适配**：在 `ggml-vulkan` 补齐 `block_q2_0c`（`packed16` 16-bit 对齐读取）、`dequant_q2_0c.comp`、`get_rows_q2_0c`、`mul_mat_vec` / `mul_mm` 与 **`mul_mat_vecq` / `mul_mmq`（`q8_1` 整数点积加速核）**，并对高通 Adreno (`VK_VENDOR_ID_QUALCOMM`) 自动跳过 `GGML_OP_FLASH_ATTN_EXT` 避免闭源驱动 `VK_ERROR_UNKNOWN`。
+4. **KV 前缀复用**：`LlamaVulkanBackend` 通过 `llama_memory_seq_rm` 复用最长公共前缀 KV 并报告 `cached_tokens`。
 
 ## 可调配置项（右上角 `⚙`）
 

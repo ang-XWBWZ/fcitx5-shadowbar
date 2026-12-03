@@ -128,6 +128,18 @@ if [[ "${USE_VULKAN}" == "ON" ]]; then
     fi
 fi
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+PATCH_FILE="${ROOT_DIR}/android-app/patches/llama_q2_0c_vulkan.patch"
+STAGE_VK_PREFIX="${ROOT_DIR}/android-app/third_party/vk-prefix"
+
+if [[ "${USE_VULKAN}" == "ON" ]] && [[ -f "${STAGE_VK_PREFIX}/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake" ]] && [[ ! -f /usr/include/spirv/unified1/spirv.hpp ]] && [[ ! -f /usr/local/include/spirv/unified1/spirv.hpp ]]; then
+    EXTRA_CMAKE_ARGS+=(
+        "-DSPIRV-Headers_DIR=${STAGE_VK_PREFIX}/share/cmake/SPIRV-Headers"
+        "-DCMAKE_CXX_FLAGS=-I${STAGE_VK_PREFIX}/include"
+    )
+fi
+
 echo "[1/4] Fetching llama.cpp (${LLAMA_COMMIT}) from ${LLAMA_REPO_URL}..."
 if [[ ! -d "${SRC_DIR}/.git" ]]; then
     mkdir -p "${SRC_DIR}"
@@ -137,7 +149,12 @@ else
     git -C "${SRC_DIR}" remote set-url origin "${LLAMA_REPO_URL}"
 fi
 git -C "${SRC_DIR}" fetch --depth 1 origin "${LLAMA_COMMIT}"
-git -C "${SRC_DIR}" checkout --detach -q FETCH_HEAD
+git -C "${SRC_DIR}" checkout -f --detach -q FETCH_HEAD
+git -C "${SRC_DIR}" clean -fd -q
+if [[ -f "${PATCH_FILE}" ]]; then
+    echo "[1.5/4] Applying Q2_0C + Vulkan shader optimizations (${PATCH_FILE})..."
+    git -C "${SRC_DIR}" apply --whitespace=nowarn "${PATCH_FILE}"
+fi
 
 echo "[2/4] Configuring CMake (GGML_VULKAN=${USE_VULKAN}, GGML_NATIVE=${GGML_NATIVE_MODE})..."
 cmake -S "${SRC_DIR}" -B "${BUILD_DIR}" \

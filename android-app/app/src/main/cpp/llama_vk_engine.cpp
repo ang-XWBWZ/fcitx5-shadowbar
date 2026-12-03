@@ -135,6 +135,7 @@ bool LlamaVulkanBackend::isLoaded() const {
 
 void LlamaVulkanBackend::unload() {
     std::lock_guard<std::mutex> lk(mu_);
+    cached_tokens_.clear();
 #ifdef SHADOWBAR_HAS_LLAMA_VULKAN
     if (ctx_) {
         llama_free(static_cast<llama_context *>(ctx_));
@@ -209,6 +210,7 @@ bool LlamaVulkanBackend::loadInternal(const std::string &path,
     ctx_len_ = ctx_len;
     threads_ = threads;
     gpu_layers_ = gpu_layers;
+    cached_tokens_.clear();
     return true;
 #else
     (void)path;
@@ -383,25 +385,54 @@ bool LlamaVulkanBackend::generateChat(
     }
     tokens.resize(static_cast<size_t>(n_tok));
 
-    llama_memory_clear(llama_get_memory(ctx), true);
+    llama_memory_t mem = llama_get_memory(ctx);
+    int lcp = 0;
+    const int max_keep = std::max(0, n_tok - 1);
+    while (lcp < max_keep && lcp < static_cast<int>(cached_tokens_.size()) &&
+           cached_tokens_[static_cast<size_t>(lcp)] == tokens[static_cast<size_t>(lcp)]) {
+        ++lcp;
+    }
+    if (lcp > 0 && mem) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1) ||
+            llama_memory_seq_pos_max(mem, 0) != static_cast<llama_pos>(lcp - 1)) {
+            lcp = 0;
+        }
+    }
+    if (lcp == 0) {
+        if (mem) llama_memory_clear(mem, true);
+        cached_tokens_.clear();
+    }
 
     using Clock = std::chrono::steady_clock;
     const auto t0 = Clock::now();
-    llama_batch batch = llama_batch_get_one(tokens.data(), n_tok);
-    int prefill_rc = -1;
-    try {
-        prefill_rc = llama_decode(ctx, batch);
-    } catch (const std::exception &e) {
-        if (error) *error = std::string("llama_decode prefill exception: ") + e.what();
-        return false;
-    } catch (...) {
-        if (error) *error = "llama_decode prefill unknown exception";
-        return false;
+    const int batch_cap = std::max(1, static_cast<int>(llama_n_batch(ctx)));
+    int eval_offset = lcp;
+    while (eval_offset < n_tok) {
+        const int chunk = std::min(batch_cap, n_tok - eval_offset);
+        llama_batch batch = llama_batch_get_one(tokens.data() + eval_offset, chunk);
+        int prefill_rc = -1;
+        try {
+            prefill_rc = llama_decode(ctx, batch);
+        } catch (const std::exception &e) {
+            cached_tokens_.clear();
+            if (mem) llama_memory_clear(mem, true);
+            if (error) *error = std::string("llama_decode prefill exception: ") + e.what();
+            return false;
+        } catch (...) {
+            cached_tokens_.clear();
+            if (mem) llama_memory_clear(mem, true);
+            if (error) *error = "llama_decode prefill unknown exception";
+            return false;
+        }
+        if (prefill_rc != 0) {
+            cached_tokens_.clear();
+            if (mem) llama_memory_clear(mem, true);
+            if (error) *error = "llama_decode prefill failed";
+            return false;
+        }
+        eval_offset += chunk;
     }
-    if (prefill_rc != 0) {
-        if (error) *error = "llama_decode prefill failed";
-        return false;
-    }
+    cached_tokens_.assign(tokens.begin(), tokens.end());
     const auto t_prefill = Clock::now();
 
     auto sparams = llama_sampler_chain_default_params();
@@ -454,13 +485,20 @@ bool LlamaVulkanBackend::generateChat(
         try {
             decode_rc = llama_decode(ctx, next_batch);
         } catch (const std::exception &e) {
+            llama_sampler_free(smpl);
+            cached_tokens_.clear();
+            if (mem) llama_memory_clear(mem, true);
             if (error) *error = std::string("llama_decode exception: ") + e.what();
             return false;
         } catch (...) {
+            llama_sampler_free(smpl);
+            cached_tokens_.clear();
+            if (mem) llama_memory_clear(mem, true);
             if (error) *error = "llama_decode unknown exception";
             return false;
         }
         if (decode_rc != 0) {
+            cached_tokens_.clear();
             break;
         }
     }
@@ -477,7 +515,7 @@ bool LlamaVulkanBackend::generateChat(
 
     if (stats) {
         stats->prompt_tokens = n_tok;
-        stats->cached_prefix_tokens = 0;
+        stats->cached_prefix_tokens = lcp;
         stats->completion_tokens = gen_count;
         stats->prefill_ms = prefill_ms;
         stats->decode_ms = decode_ms;
