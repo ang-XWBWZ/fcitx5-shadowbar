@@ -144,8 +144,48 @@ jobs:
             dist/shadowbar-hy-engine-linux-amd64.tar.gz
             dist/shadowbar-hy-engine-linux-amd64.tar.gz.sha256
 
+  build-llama-server:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Install Vulkan & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            git \
+            glslang-tools \
+            glslc \
+            libvulkan-dev \
+            pkgconf \
+            spirv-headers
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build 2-bit Vulkan + CPU llama-server
+        run: |
+          mkdir -p dist
+          GGML_VULKAN=ON GGML_NATIVE=OFF ./scripts/build_llama_server.sh dist/llama-server
+          ldd dist/llama-server
+          dist/llama-server --version
+          tar -C dist -czf dist/shadowbar-llama-server-linux-amd64.tar.gz llama-server
+          (cd dist && sha256sum shadowbar-llama-server-linux-amd64.tar.gz > shadowbar-llama-server-linux-amd64.tar.gz.sha256)
+          ls -lh dist/
+
+      - name: Upload 2-bit Vulkan llama-server tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowbar-llama-server-linux-amd64
+          path: |
+            dist/shadowbar-llama-server-linux-amd64.tar.gz
+            dist/shadowbar-llama-server-linux-amd64.tar.gz.sha256
+
   release:
-    needs: [build-test-deb, build-dedicated-engine]
+    needs: [build-test-deb, build-dedicated-engine, build-llama-server]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -164,7 +204,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          (cd release-assets && sha256sum *.deb shadowbar-hy-engine-linux-amd64.tar.gz > SHA256SUMS.txt)
+          (cd release-assets && sha256sum *.deb shadowbar-hy-engine-linux-amd64.tar.gz shadowbar-llama-server-linux-amd64.tar.gz > SHA256SUMS.txt)
           ls -lh release-assets/
           if gh release view "${TAG_NAME}" --repo "${REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/* --repo "${REPO}" --clobber
