@@ -326,7 +326,7 @@ index ffccff3..3da09f7 100644
  GGML_API size_t quantize_q4_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
  GGML_API size_t quantize_q5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index a923755..e1d5ec6 100644
+index a923755..80dccec 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -3029,7 +3029,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
@@ -524,7 +524,24 @@ index a923755..e1d5ec6 100644
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_0], "get_rows_q4_0_f32", get_rows_q4_0_f32_len, get_rows_q4_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_1], "get_rows_q4_1_f32", get_rows_q4_1_f32_len, get_rows_q4_1_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q5_0], "get_rows_q5_0_f32", get_rows_q5_0_f32_len, get_rows_q5_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-@@ -7638,6 +7661,7 @@ static vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type
+@@ -6414,7 +6437,15 @@ static vk_device ggml_vk_get_device(size_t idx) {
+             device->coopmat_support = false;
+         }
+ 
+-        device->integer_dot_product = device->integer_dot_product && shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
++        const bool is_qualcomm_vk =
++            device->vendor_id == VK_VENDOR_ID_QUALCOMM ||
++            device->vendor_id == 0x17CB ||
++            driver_props.driverID == vk::DriverId::eQualcommProprietary;
++
++        device->integer_dot_product =
++            device->integer_dot_product &&
++            shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated &&
++            (!is_qualcomm_vk || getenv("GGML_VK_ENABLE_QUALCOMM_INT_DOT") != nullptr);
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 
+@@ -7638,6 +7669,7 @@ static vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type
          case GGML_TYPE_IQ4_NL:
          case GGML_TYPE_MXFP4:
          case GGML_TYPE_NVFP4:
@@ -532,7 +549,7 @@ index a923755..e1d5ec6 100644
              break;
          default:
              return nullptr;
-@@ -7712,6 +7736,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
+@@ -7712,6 +7744,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_pipeline(ggml_backend_vk_conte
          case GGML_TYPE_IQ4_NL:
          case GGML_TYPE_MXFP4:
          case GGML_TYPE_NVFP4:
@@ -540,7 +557,7 @@ index a923755..e1d5ec6 100644
              break;
          default:
              return nullptr;
-@@ -7735,6 +7760,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+@@ -7735,6 +7768,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
      if (b_type == GGML_TYPE_Q8_1) {
          switch (a_type) {
              case GGML_TYPE_Q2_0:
@@ -548,7 +565,7 @@ index a923755..e1d5ec6 100644
              case GGML_TYPE_Q4_0:
              case GGML_TYPE_Q4_1:
              case GGML_TYPE_Q5_0:
-@@ -7781,6 +7807,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+@@ -7781,6 +7815,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
          case GGML_TYPE_IQ4_NL:
          case GGML_TYPE_MXFP4:
          case GGML_TYPE_NVFP4:
@@ -556,7 +573,7 @@ index a923755..e1d5ec6 100644
              break;
          default:
              return nullptr;
-@@ -7874,6 +7901,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_id_pipeline(ggml_backend_vk_co
+@@ -7874,6 +7909,7 @@ static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_id_pipeline(ggml_backend_vk_co
          case GGML_TYPE_IQ4_NL:
          case GGML_TYPE_MXFP4:
          case GGML_TYPE_NVFP4:
@@ -564,7 +581,7 @@ index a923755..e1d5ec6 100644
              break;
          default:
              return nullptr;
-@@ -7900,6 +7928,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+@@ -7900,6 +7936,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
      if (b_type == GGML_TYPE_Q8_1) {
          switch (a_type) {
              case GGML_TYPE_Q2_0:
@@ -572,7 +589,7 @@ index a923755..e1d5ec6 100644
              case GGML_TYPE_Q4_0:
              case GGML_TYPE_Q4_1:
              case GGML_TYPE_Q5_0:
-@@ -7946,6 +7975,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+@@ -7946,6 +7983,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
          case GGML_TYPE_IQ4_NL:
          case GGML_TYPE_MXFP4:
          case GGML_TYPE_NVFP4:
@@ -580,7 +597,7 @@ index a923755..e1d5ec6 100644
              break;
          default:
              return nullptr;
-@@ -9404,7 +9434,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+@@ -9404,7 +9442,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
      // Quantization overhead is not worth it for small k
      switch (device->vendor_id) {
      case VK_VENDOR_ID_NVIDIA:
@@ -589,7 +606,7 @@ index a923755..e1d5ec6 100644
              return true;
          }
  
-@@ -9432,7 +9462,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+@@ -9432,7 +9470,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
          }
      case VK_VENDOR_ID_INTEL:
          if (device->architecture == vk_device_architecture::INTEL_XE2) {
@@ -598,7 +615,7 @@ index a923755..e1d5ec6 100644
                  return true;
              }
          }
-@@ -18013,6 +18043,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -18013,6 +18051,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                      case GGML_TYPE_IQ4_NL:
                      case GGML_TYPE_MXFP4:
                      case GGML_TYPE_NVFP4:
@@ -606,17 +623,19 @@ index a923755..e1d5ec6 100644
                          break;
                      default:
                          return false;
-@@ -18043,6 +18074,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -18043,6 +18082,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
              }
          case GGML_OP_FLASH_ATTN_EXT:
              {
-+                if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && getenv("GGML_VK_ENABLE_QUALCOMM_FA") == nullptr) {
++                if ((device->vendor_id == VK_VENDOR_ID_QUALCOMM || device->vendor_id == 0x17CB ||
++                     device->driver_id == vk::DriverId::eQualcommProprietary) &&
++                    getenv("GGML_VK_ENABLE_QUALCOMM_FA") == nullptr) {
 +                    return false;
 +                }
                  bool coopmat2 = device->coopmat2;
                  uint32_t HSK = op->src[1]->ne[0];
                  uint32_t HSV = op->src[2]->ne[0];
-@@ -18118,6 +18152,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+@@ -18118,6 +18162,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                      case GGML_TYPE_IQ4_NL:
                      case GGML_TYPE_MXFP4:
                      case GGML_TYPE_NVFP4:

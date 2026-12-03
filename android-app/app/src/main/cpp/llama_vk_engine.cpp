@@ -186,6 +186,13 @@ bool LlamaVulkanBackend::loadInternal(const std::string &path,
     cparams.n_batch = static_cast<uint32_t>(std::min(512, std::max(128, ctx_len)));
     cparams.n_threads = std::max(1, threads);
     cparams.n_threads_batch = std::max(1, threads);
+#if defined(__ANDROID__)
+    // Qualcomm Adreno Vulkan drivers reject flash_attn_f32_f16* pipelines with VK_ERROR_UNKNOWN;
+    // force standard unfused attention (MUL_MAT + SOFT_MAX) on Vulkan GPU.
+    if (gpu_layers != 0) {
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
+#endif
 
     llama_context *c = nullptr;
     try {
