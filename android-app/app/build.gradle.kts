@@ -14,7 +14,7 @@ android {
         minSdk = 28
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.7-arm-vulkan"
+        versionName = providers.gradleProperty("shadowbarVersionName").orElse("0.1.9-arm-vulkan").get()
 
         ndk {
             abiFilters += listOf("arm64-v8a")
