@@ -5,6 +5,7 @@ add_library(shadowbar_op_core STATIC
     src/config.cpp
     src/translation_cache.cpp
     src/cpu_caps.cpp
+    src/pal.cpp
     src/q2_0c.cpp
     src/q6_k.cpp
     src/gguf_loader.cpp
@@ -18,11 +19,17 @@ target_include_directories(shadowbar_op_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 target_compile_features(shadowbar_op_core PUBLIC cxx_std_20)
-target_compile_options(shadowbar_op_core PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT MSVC)
+    target_compile_options(shadowbar_op_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+set_target_properties(shadowbar_op_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(shadowbar_op_core PUBLIC
     Threads::Threads
     nlohmann_json::nlohmann_json
 )
+if(WIN32)
+    target_link_libraries(shadowbar_op_core PUBLIC ws2_32 psapi)
+endif()
 
 add_executable(shadowbar-hy-engine
     src/main.cpp

@@ -14,11 +14,14 @@ struct CpuCapabilities {
     bool avx512vnni = false;
     bool avx512vbmi = false;
     bool gfni = false;
+    bool neon = false;
+    bool arm_dotprod = false;
+    bool arm_i8mm = false;
+    bool arm_sve = false;
 };
 
-/// Probes runtime CPU ISA support (safe fallback to all-false on non-x86_64 hosts).
 /// Explicit override of the CPU kernel path (auto = runtime detect).
-enum class IsaLevel { Auto, Vnni, Bw, Scalar };
+enum class IsaLevel { Auto, Vnni, Bw, ArmI8mm, ArmDotProd, ArmNeon, Scalar };
 
 void setIsaLevel(IsaLevel level);
 IsaLevel isaLevel();

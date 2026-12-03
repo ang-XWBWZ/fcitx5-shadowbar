@@ -1,4 +1,5 @@
 #include "hy_engine/thread_pool.hpp"
+#include "hy_engine/pal.hpp"
 
 #include <algorithm>
 
@@ -15,6 +16,9 @@ inline void cpuRelax() {
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
     _mm_pause();
+#elif (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__aarch64__) || defined(__arm__))
+    __asm__ __volatile__("yield" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -23,9 +27,9 @@ inline void cpuRelax() {
 } // namespace
 
 WorkerPool::WorkerPool(size_t num_threads) {
-    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t perf = pal::queryPerfCoreCount();
     const size_t desired =
-        (num_threads > 0) ? num_threads : std::max<size_t>(1, hw ? hw : 4);
+        (num_threads > 0) ? num_threads : std::max<size_t>(1, perf);
     total_threads_ = std::clamp<size_t>(desired, 1, 64);
     for (size_t i = 1; i < total_threads_; ++i) {
         workers_.emplace_back([this, i]() { workerLoop(i); });

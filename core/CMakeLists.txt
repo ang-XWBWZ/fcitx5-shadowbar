@@ -25,6 +25,8 @@ add_library(shadowbar_core STATIC
     src/c_api.cpp
 )
 
+option(SHADOWBAR_CORE_LOCAL_ONLY "Build shadowbar_core without libcurl dependency" OFF)
+
 target_include_directories(shadowbar_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -32,10 +34,15 @@ target_include_directories(shadowbar_core
 
 target_link_libraries(shadowbar_core
     PUBLIC
-        CURL::libcurl
         nlohmann_json::nlohmann_json
         Threads::Threads
 )
+
+if(SHADOWBAR_CORE_LOCAL_ONLY)
+    target_compile_definitions(shadowbar_core PUBLIC SHADOWBAR_CORE_LOCAL_ONLY=1)
+else()
+    target_link_libraries(shadowbar_core PUBLIC CURL::libcurl)
+endif()
 
 if(SHADOWBAR_SQLITE3_TARGET)
     target_link_libraries(shadowbar_core PRIVATE ${SHADOWBAR_SQLITE3_TARGET})

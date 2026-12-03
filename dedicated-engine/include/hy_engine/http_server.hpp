@@ -54,6 +54,15 @@ public:
               std::string *error = nullptr,
               size_t max_slots = 16);
 
+    bool loadFromFd(int fd,
+                    const std::string &display_name,
+                    size_t max_ctx = 2048,
+                    size_t threads = 0,
+                    std::string *error = nullptr,
+                    size_t max_slots = 4);
+
+    void unload();
+
     bool enableNpuPrefill(const std::string &pdi_path,
                           const std::string &insts_path,
                           size_t batch_tokens = 64,
@@ -119,6 +128,7 @@ private:
     TranslationCache cache_;
     long idle_sec_ = 0;
     std::string model_path_;
+    int model_fd_ = -1;
     size_t load_threads_ = 10;
 
     // Remembered NPU config so idle unload -> reload restores XDNA2 offload automatically.

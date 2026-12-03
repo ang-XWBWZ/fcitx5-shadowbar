@@ -2742,7 +2742,7 @@ void OfflineDictionary::reload(const std::vector<ExternalDictSpec> &specs) {
             auto fsize = fs::file_size(c.spec.path, ec);
             auto mtime = fs::last_write_time(c.spec.path, ec).time_since_epoch().count();
             sig << c.spec.path << ':' << c.spec.source_lang << "->" << c.spec.target_lang
-                << ':' << fsize << ':' << mtime << ';';
+                << ':' << fsize << ':' << static_cast<long long>(mtime) << ';';
             active_candidates.push_back(c);
         } else if (!c.is_default) {
             sig << c.spec.path << ":missing;";

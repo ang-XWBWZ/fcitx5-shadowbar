@@ -66,3 +66,12 @@ __pycache__/
 # local build artifacts
 /shadowbar-hy-engine-static-x86_64
 __pycache__/
+
+# Android build & third-party staging
+android-app/.gradle/
+android-app/local.properties
+android-app/app/build/
+android-app/app/.cxx/
+android-app/third_party/
+*.apk
+*.aab

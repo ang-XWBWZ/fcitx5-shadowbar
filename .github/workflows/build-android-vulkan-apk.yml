@@ -1,0 +1,61 @@
+name: Build Android ARM64 Vulkan APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android-app/**"
+      - "core/**"
+      - "dedicated-engine/**"
+      - ".github/workflows/build-android-vulkan-apk.yml"
+  pull_request:
+    paths:
+      - "android-app/**"
+      - "core/**"
+      - "dedicated-engine/**"
+  workflow_dispatch:
+
+jobs:
+  build-android-vulkan-apk:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host Vulkan shader compiler (glslc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc glslang-tools libvulkan-dev ninja-build
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27, Platform 35 & CMake 3.22.1
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Stage third-party sources (llama.cpp PR #22836 + nlohmann_json)
+        run: ./android-app/scripts/prepare_third_party.sh
+
+      - name: Build ARM64 Vulkan APK
+        working-directory: android-app
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowbar-arm64-vulkan-apk
+          path: android-app/app/build/outputs/apk/debug/*.apk

@@ -1,4 +1,5 @@
 #include "hy_engine/config.hpp"
+#include "hy_engine/pal.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -8,16 +9,17 @@
 #include <fstream>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace shadowbar::hy_engine {
 
 namespace {
 
 std::string homeDir() {
-    const char *h = std::getenv("HOME");
-    return h ? std::string(h) : std::string(".");
+    return pal::homeDirectory();
 }
 
 std::string trim(const std::string &s) {
@@ -41,6 +43,9 @@ bool parseIsa(const std::string &v, IsaLevel &out) {
     if (s == "auto" || s == "default") { out = IsaLevel::Auto; return true; }
     if (s == "vnni" || s == "avx512vnni" || s == "avx512_vnni") { out = IsaLevel::Vnni; return true; }
     if (s == "bw" || s == "avx512bw" || s == "avx512") { out = IsaLevel::Bw; return true; }
+    if (s == "i8mm" || s == "arm_i8mm") { out = IsaLevel::ArmI8mm; return true; }
+    if (s == "dotprod" || s == "arm_dotprod") { out = IsaLevel::ArmDotProd; return true; }
+    if (s == "neon" || s == "arm_neon") { out = IsaLevel::ArmNeon; return true; }
     if (s == "scalar" || s == "ref" || s == "fp32") { out = IsaLevel::Scalar; return true; }
     return false;
 }
@@ -58,10 +63,10 @@ bool parseBackend(const std::string &v, Backend &out) {
 } // namespace
 
 void initDefaultConfig(HyEngineConfig &cfg) {
-    cfg.cache_dir = homeDir() + "/.cache/shadowbar/hy-engine-cache";
+    cfg.cache_dir = pal::defaultCacheRoot() + "/hy-engine-cache";
 }
 
-std::string defaultConfigPath() { return homeDir() + "/.config/shadowbar/hy-engine.conf"; }
+std::string defaultConfigPath() { return pal::defaultConfigRoot() + "/hy-engine.conf"; }
 
 const char *backendName(Backend b) {
     switch (b) {
@@ -75,6 +80,9 @@ const char *isaName(IsaLevel l) {
     switch (l) {
         case IsaLevel::Vnni: return "vnni";
         case IsaLevel::Bw: return "bw";
+        case IsaLevel::ArmI8mm: return "i8mm";
+        case IsaLevel::ArmDotProd: return "dotprod";
+        case IsaLevel::ArmNeon: return "neon";
         case IsaLevel::Scalar: return "scalar";
         default: return "auto";
     }
@@ -237,13 +245,18 @@ bool findDefaultNpuArtifacts(std::string &pdi_out,
     std::vector<fs::path> roots;
 
     // 1. Directory containing the running executable (/proc/self/exe, then argv0).
+    bool found_exe = false;
+#if defined(__linux__)
     char exe_buf[4096] = {};
     const ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
     if (n > 0) {
         const fs::path exe_dir = fs::path(std::string(exe_buf, static_cast<size_t>(n))).parent_path();
         roots.push_back(exe_dir / "npu");
         roots.push_back(exe_dir.parent_path() / "share" / "shadowbar" / "npu");
-    } else if (argv0 && argv0[0] != '\0') {
+        found_exe = true;
+    }
+#endif
+    if (!found_exe && argv0 && argv0[0] != '\0') {
         const fs::path exe_dir = fs::path(argv0).parent_path();
         if (!exe_dir.empty()) {
             roots.push_back(exe_dir / "npu");

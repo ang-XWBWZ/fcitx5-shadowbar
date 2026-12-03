@@ -1,23 +1,24 @@
 #include "hy_engine/http_server.hpp"
 #include "hy_engine/config.hpp"
+#include "hy_engine/pal.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
-#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iostream>
-#include <netinet/in.h>
 #include <numeric>
 #include <sstream>
-#include <sys/socket.h>
+#ifndef _WIN32
 #include <unistd.h>
+#else
+#include <process.h>
+#endif
 
 namespace shadowbar::hy_engine {
 
@@ -203,7 +204,20 @@ StandaloneTranslatorRuntime::StandaloneTranslatorRuntime()
     : start_time_(std::chrono::steady_clock::now()) {}
 
 StandaloneTranslatorRuntime::~StandaloneTranslatorRuntime() {
+    unload();
+}
+
+void StandaloneTranslatorRuntime::unload() {
     stopScheduler();
+    model_.unload();
+    slots_.clear();
+    model_loaded_.store(false);
+#ifndef _WIN32
+    if (model_fd_ >= 0) {
+        ::close(model_fd_);
+        model_fd_ = -1;
+    }
+#endif
 }
 
 void StandaloneTranslatorRuntime::startScheduler() {
@@ -251,7 +265,7 @@ bool StandaloneTranslatorRuntime::load(const std::string &model_path,
                                        size_t threads,
                                        std::string *error,
                                        size_t max_slots) {
-    stopScheduler();
+    unload();
     if (!tokenizer_.loadFromGguf(model_path, error)) {
         return false;
     }
@@ -276,6 +290,57 @@ bool StandaloneTranslatorRuntime::load(const std::string &model_path,
     }
     idle_thread_ = std::thread(&StandaloneTranslatorRuntime::idleLoop, this);
     return true;
+}
+
+bool StandaloneTranslatorRuntime::loadFromFd(int fd,
+                                             const std::string &display_name,
+                                             size_t max_ctx,
+                                             size_t threads,
+                                             std::string *error,
+                                             size_t max_slots) {
+#ifdef _WIN32
+    (void)fd;
+    (void)display_name;
+    (void)max_ctx;
+    (void)threads;
+    (void)max_slots;
+    if (error) *error = "loadFromFd is only supported on POSIX/Android";
+    return false;
+#else
+    unload();
+    if (fd < 0) {
+        if (error) *error = "invalid file descriptor";
+        return false;
+    }
+    const int dup_fd = ::dup(fd);
+    if (dup_fd < 0) {
+        if (error) *error = "dup(fd) failed";
+        return false;
+    }
+    if (!tokenizer_.loadFromFd(dup_fd, error) ||
+        !model_.loadFromFd(dup_fd, threads, error)) {
+        ::close(dup_fd);
+        return false;
+    }
+    model_fd_ = dup_fd;
+    model_path_ = display_name.empty() ? ("fd://" + std::to_string(fd)) : display_name;
+    load_threads_ = threads;
+    model_loaded_.store(true);
+    last_activity_ms_.store(nowMsHC());
+    max_ctx_ = std::max<size_t>(256, max_ctx);
+    const size_t n_slots = std::max<size_t>(1, max_slots);
+    max_slots_ = n_slots;
+    slots_.clear();
+    slots_.resize(n_slots);
+    slots_[0].kv = model_.createKvCache(max_ctx_);
+    startScheduler();
+    stop_idle_.store(false);
+    if (idle_thread_.joinable()) {
+        idle_thread_.join();
+    }
+    idle_thread_ = std::thread(&StandaloneTranslatorRuntime::idleLoop, this);
+    return true;
+#endif
 }
 
 void StandaloneTranslatorRuntime::schedulerLoop() {
@@ -581,7 +646,10 @@ bool StandaloneTranslatorRuntime::enableNpuPrefill(const std::string &pdi_path,
 void StandaloneTranslatorRuntime::ensureModelLoadedLocked(std::string *error) {
     if (model_loaded_.load()) return;
     std::string err;
-    if (!model_.loadFromGguf(model_path_, load_threads_, &err)) {
+    const bool loaded = (model_fd_ >= 0)
+                            ? model_.loadFromFd(model_fd_, load_threads_, &err)
+                            : model_.loadFromGguf(model_path_, load_threads_, &err);
+    if (!loaded) {
         if (error) *error = err;
         return;
     }
@@ -785,13 +853,21 @@ std::string StandaloneTranslatorRuntime::statusJson() const {
     j["service"] = "shadowbar-hy-engine";
     j["version"] = "0.1.0-m1";
     j["read_only"] = true;
+#ifdef _WIN32
+    j["pid"] = static_cast<long>(_getpid());
+#else
     j["pid"] = static_cast<long>(::getpid());
+#endif
     const long long now_wall = nowMsHC();
     j["time_ms"] = now_wall;
     {
         std::time_t tt = std::time(nullptr);
         std::tm tmv{};
+#ifdef _WIN32
+        localtime_s(&tmv, &tt);
+#else
         localtime_r(&tt, &tmv);
+#endif
         char buf[40];
         std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", &tmv);
         j["time"] = std::string(buf);
@@ -896,51 +972,19 @@ std::string StandaloneTranslatorRuntime::statusJson() const {
     j["cache"] = ca;
 
     // ---- system resources ----
-    double rss_mb = -1.0;
-    {
-        std::ifstream st("/proc/self/status");
-        std::string line;
-        while (std::getline(st, line)) {
-            if (line.rfind("VmRSS:", 0) == 0) {
-                rss_mb = std::atof(line.c_str() + 6) / 1024.0;
-                break;
-            }
-        }
-    }
-    double la1 = -1.0, la5 = -1.0, la15 = -1.0;
-    {
-        std::ifstream f("/proc/loadavg");
-        if (f) f >> la1 >> la5 >> la15;
-    }
-    double mem_total = -1.0, mem_avail = -1.0;
-    {
-        std::ifstream f("/proc/meminfo");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("MemTotal:", 0) == 0 || line.rfind("MemAvailable:", 0) == 0) {
-                std::istringstream is(line);
-                std::string k, u;
-                double v = 0.0;
-                is >> k >> v >> u;
-                if (k == "MemTotal:") mem_total = v / 1024.0;
-                else mem_avail = v / 1024.0;
-            }
-        }
-    }
-    double host_up = 0.0;
-    {
-        std::ifstream f("/proc/uptime");
-        if (f) f >> host_up;
-    }
+    const pal::SystemMetrics sm = pal::querySystemMetrics();
     nlohmann::json sys;
-    sys["rss_mb"] = rss_mb;
-    sys["loadavg_1m"] = la1;
-    sys["loadavg_5m"] = la5;
-    sys["loadavg_15m"] = la15;
-    sys["host_uptime_sec"] = host_up;
-    sys["cpu_count"] = static_cast<long>(sysconf(_SC_NPROCESSORS_ONLN));
-    sys["mem_total_mb"] = mem_total;
-    sys["mem_available_mb"] = mem_avail;
+    sys["rss_mb"] = sm.rss_mb;
+    sys["loadavg_1m"] = sm.loadavg_1m;
+    sys["loadavg_5m"] = sm.loadavg_5m;
+    sys["loadavg_15m"] = sm.loadavg_15m;
+    sys["host_uptime_sec"] = sm.host_uptime_sec;
+    sys["cpu_count"] = sm.cpu_count;
+    sys["mem_total_mb"] = sm.mem_total_mb;
+    sys["mem_available_mb"] = sm.mem_available_mb;
+    if (sm.thermal_celsius > 0.0) {
+        sys["thermal_celsius"] = sm.thermal_celsius;
+    }
     j["system"] = sys;
 
     return j.dump();
@@ -948,19 +992,11 @@ std::string StandaloneTranslatorRuntime::statusJson() const {
 
 namespace {
 
-bool sendAll(int fd, const char *data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
-            return false;
-        }
-        sent += static_cast<size_t>(n);
-    }
-    return true;
+bool sendAll(pal::SocketFd fd, const char *data, size_t len) {
+    return pal::netSendAll(fd, data, len);
 }
 
-void sendHttpJson(int fd, int status, const std::string &body) {
+void sendHttpJson(pal::SocketFd fd, int status, const std::string &body) {
     const char *reason = (status == 200) ? "OK" : "Bad Request";
     std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + reason +
                       "\r\nContent-Type: application/json\r\n"
@@ -980,12 +1016,12 @@ std::string toLowerAscii(std::string s) {
     return s;
 }
 
-bool readHttpRequest(int fd, std::string &method, std::string &path, std::string &body) {
+bool readHttpRequest(pal::SocketFd fd, std::string &method, std::string &path, std::string &body) {
     std::string raw;
     char buf[4096];
     size_t hdr_end = std::string::npos;
     while (hdr_end == std::string::npos) {
-        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        const int n = pal::netRecv(fd, buf, sizeof(buf));
         if (n <= 0) {
             return false;
         }
@@ -1019,7 +1055,7 @@ bool readHttpRequest(int fd, std::string &method, std::string &path, std::string
 
     body = raw.substr(hdr_end + 4);
     while (body.size() < content_len) {
-        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        const int n = pal::netRecv(fd, buf, sizeof(buf));
         if (n <= 0) {
             break;
         }
@@ -1034,27 +1070,9 @@ bool readHttpRequest(int fd, std::string &method, std::string &path, std::string
 } // namespace
 
 int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::string &host) {
-    std::signal(SIGPIPE, SIG_IGN);
-
-    const int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        std::cerr << "Error: failed to create socket\n";
-        return 1;
-    }
-    int yes = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
-
-    if (bind(srv, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
-        listen(srv, 64) != 0) {
+    const pal::SocketFd srv = pal::netBindAndListen(host, port, 64);
+    if (srv == pal::kInvalidSocket) {
         std::cerr << "Error: failed to bind/listen on " << host << ":" << port << "\n";
-        close(srv);
         return 1;
     }
 
@@ -1065,12 +1083,12 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
     std::atomic<size_t> active_handlers{0};
     const size_t max_handlers = std::max<size_t>(32, runtime.maxSlots() * 4);
 
-    auto handle_client = [&](int cli) {
+    auto handle_client = [&](pal::SocketFd cli) {
         struct HandlerGuard {
-            int fd;
+            pal::SocketFd fd;
             std::atomic<size_t> &cnt;
             ~HandlerGuard() {
-                close(fd);
+                pal::netClose(fd);
                 cnt.fetch_sub(1, std::memory_order_relaxed);
             }
         } guard{cli, active_handlers};
@@ -1239,20 +1257,20 @@ int runHttpServer(StandaloneTranslatorRuntime &runtime, int port, const std::str
     };
 
     for (;;) {
-        const int cli = accept(srv, nullptr, nullptr);
-        if (cli < 0) {
+        const pal::SocketFd cli = pal::netAccept(srv);
+        if (cli == pal::kInvalidSocket) {
             continue;
         }
         if (active_handlers.load(std::memory_order_relaxed) >= max_handlers) {
             sendHttpJson(cli, 503, R"({"error":"server busy"})");
-            close(cli);
+            pal::netClose(cli);
             continue;
         }
         active_handlers.fetch_add(1, std::memory_order_relaxed);
         std::thread(handle_client, cli).detach();
     }
 
-    close(srv);
+    pal::netClose(srv);
     return 0;
 }
 

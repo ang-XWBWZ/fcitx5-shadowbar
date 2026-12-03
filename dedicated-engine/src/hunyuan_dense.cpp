@@ -6,17 +6,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <fcntl.h>
 #include <future>
 #include <limits>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace shadowbar::hy_engine {
@@ -160,6 +158,74 @@ inline void accumScaled4Avx512F(float *o0,
 }
 #endif
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline float dotProductNeon(const float *a, const float *b, size_t n) {
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    size_t d = 0;
+    for (; d + 8 <= n; d += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + d), vld1q_f32(b + d));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + d + 4), vld1q_f32(b + d + 4));
+    }
+    acc0 = vaddq_f32(acc0, acc1);
+    float res = vaddvq_f32(acc0);
+    for (; d < n; ++d) {
+        res += a[d] * b[d];
+    }
+    return res;
+}
+
+inline void accumScaledNeon(float *dst, const float *src, float scale, size_t n) {
+    const float32x4_t vs = vdupq_n_f32(scale);
+    size_t d = 0;
+    for (; d + 8 <= n; d += 8) {
+        vst1q_f32(dst + d, vfmaq_f32(vld1q_f32(dst + d), vld1q_f32(src + d), vs));
+        vst1q_f32(dst + d + 4, vfmaq_f32(vld1q_f32(dst + d + 4), vld1q_f32(src + d + 4), vs));
+    }
+    for (; d < n; ++d) {
+        dst[d] += scale * src[d];
+    }
+}
+#endif
+
+inline float dotProductSimd(const float *a, const float *b, size_t n, bool use_avx512f) {
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
+    if (use_avx512f) {
+        return dotProductAvx512F(a, b, n);
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    (void)use_avx512f;
+    return dotProductNeon(a, b, n);
+#else
+    (void)use_avx512f;
+#endif
+    float dot = 0.0f;
+    for (size_t d = 0; d < n; ++d) {
+        dot += a[d] * b[d];
+    }
+    return dot;
+}
+
+inline void accumScaledSimd(float *dst, const float *src, float scale, size_t n, bool use_avx512f) {
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
+    if (use_avx512f) {
+        accumScaledAvx512F(dst, src, scale, n);
+        return;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    (void)use_avx512f;
+    accumScaledNeon(dst, src, scale, n);
+    return;
+#else
+    (void)use_avx512f;
+#endif
+    for (size_t d = 0; d < n; ++d) {
+        dst[d] += scale * src[d];
+    }
+}
+
 void rmsNormVectorInPlace(float *vec, const float *weight, size_t n, float eps) {
     double sq_sum = 0.0;
     for (size_t i = 0; i < n; ++i) {
@@ -202,19 +268,7 @@ void gqaAttentionSingleQuery(const float *q,
             for (size_t t = 0; t < cur_seq_len; ++t) {
                 const float *kh =
                     kv.k_buf.data() + (layer * kv.max_seq + t) * kv_dim + kvh_off;
-                float dot = 0.0f;
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(_M_X64))
-                if (use_avx512f) {
-                    dot = dotProductAvx512F(qh, kh, head_dim);
-                } else
-#endif
-                {
-                    for (size_t d = 0; d < head_dim; ++d) {
-                        dot += qh[d] * kh[d];
-                    }
-                }
-                const float s = dot * kq_scale;
+                const float s = dotProductSimd(qh, kh, head_dim, use_avx512f) * kq_scale;
                 probs[t] = s;
                 max_score = std::max(max_score, s);
             }
@@ -235,17 +289,7 @@ void gqaAttentionSingleQuery(const float *q,
                 const float p = probs[t];
                 const float *vh =
                     kv.v_buf.data() + (layer * kv.max_seq + t) * kv_dim + kvh_off;
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(_M_X64))
-                if (use_avx512f) {
-                    accumScaledAvx512F(oh, vh, p, head_dim);
-                } else
-#endif
-                {
-                    for (size_t d = 0; d < head_dim; ++d) {
-                        oh[d] += p * vh[d];
-                    }
-                }
+                accumScaledSimd(oh, vh, p, head_dim, use_avx512f);
             }
         }
     };
@@ -396,19 +440,7 @@ void gqaAttentionMixedBatch(const float *q_batch,
             for (size_t p = 0; p < seq_len; ++p) {
                 const float *kh =
                     kv.k_buf.data() + (layer * kv.max_seq + p) * kv_dim + kvh_off;
-                float dot = 0.0f;
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(_M_X64))
-                if (use_avx512f) {
-                    dot = dotProductAvx512F(qh, kh, head_dim);
-                } else
-#endif
-                {
-                    for (size_t d = 0; d < head_dim; ++d) {
-                        dot += qh[d] * kh[d];
-                    }
-                }
-                const float s = dot * kq_scale;
+                const float s = dotProductSimd(qh, kh, head_dim, use_avx512f) * kq_scale;
                 probs[p] = s;
                 max_score = std::max(max_score, s);
             }
@@ -429,17 +461,7 @@ void gqaAttentionMixedBatch(const float *q_batch,
                 const float w = probs[p];
                 const float *vh =
                     kv.v_buf.data() + (layer * kv.max_seq + p) * kv_dim + kvh_off;
-#if (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(_M_X64))
-                if (use_avx512f) {
-                    accumScaledAvx512F(oh, vh, w, head_dim);
-                } else
-#endif
-                {
-                    for (size_t d = 0; d < head_dim; ++d) {
-                        oh[d] += w * vh[d];
-                    }
-                }
+                accumScaledSimd(oh, vh, w, head_dim, use_avx512f);
             }
         }
     };
@@ -475,15 +497,7 @@ HunyuanDenseModel::~HunyuanDenseModel() {
 }
 
 void HunyuanDenseModel::releaseMmap() {
-    if (mmap_base_ && mmap_base_ != MAP_FAILED) {
-        munmap(mmap_base_, mmap_size_);
-    }
-    mmap_base_ = nullptr;
-    mmap_size_ = 0;
-    if (fd_ >= 0) {
-        close(fd_);
-        fd_ = -1;
-    }
+    mapped_file_.close();
 }
 
 void HunyuanDenseModel::unload() {
@@ -514,42 +528,35 @@ bool HunyuanDenseModel::loadFromGguf(const std::string &path,
                                      std::string *error) {
     releaseMmap();
     layers_.clear();
+    if (!mapped_file_.openPath(path, error)) {
+        return false;
+    }
+    return loadFromMappedFile(num_threads, error);
+}
 
-    if (!loadGgufSummary(path, summary_, error)) {
+bool HunyuanDenseModel::loadFromFd(int fd,
+                                   size_t num_threads,
+                                   std::string *error) {
+    releaseMmap();
+    layers_.clear();
+    if (!mapped_file_.openFromFd(fd, error)) {
+        return false;
+    }
+    return loadFromMappedFile(num_threads, error);
+}
+
+bool HunyuanDenseModel::loadFromMappedFile(size_t num_threads, std::string *error) {
+    if (!parseGgufFromMemory(mapped_file_.data(), mapped_file_.size(), summary_, error)) {
+        releaseMmap();
         return false;
     }
     const auto &c = summary_.config;
     if (c.architecture != "hunyuan-dense" || c.block_count == 0 ||
         c.embedding_length == 0 || c.feed_forward_length == 0 ||
         c.head_count == 0 || c.head_count_kv == 0) {
+        releaseMmap();
         if (error) {
             *error = "unsupported or incomplete hunyuan-dense GGUF metadata";
-        }
-        return false;
-    }
-
-    fd_ = open(path.c_str(), O_RDONLY);
-    if (fd_ < 0) {
-        if (error) {
-            *error = "failed to open model file for mmap";
-        }
-        return false;
-    }
-    struct stat st {};
-    if (fstat(fd_, &st) != 0 || st.st_size <= 0) {
-        releaseMmap();
-        if (error) {
-            *error = "failed to stat model file";
-        }
-        return false;
-    }
-    mmap_size_ = static_cast<size_t>(st.st_size);
-    mmap_base_ = mmap(nullptr, mmap_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mmap_base_ == MAP_FAILED) {
-        mmap_base_ = nullptr;
-        releaseMmap();
-        if (error) {
-            *error = "mmap failed on model file";
         }
         return false;
     }
@@ -560,8 +567,7 @@ bool HunyuanDenseModel::loadFromGguf(const std::string &path,
         by_name.emplace(t.name, &t);
     }
 
-    const uint8_t *data_base =
-        static_cast<const uint8_t *>(mmap_base_) + summary_.data_section_offset;
+    const uint8_t *data_base = mapped_file_.data() + summary_.data_section_offset;
     auto ptr_for = [&](const GgufTensorInfo *t) -> const void * {
         return data_base + t->offset;
     };

@@ -45,6 +45,9 @@ struct GgufFileSummary {
 /// Parses GGUF v2/v3 metadata and tensor table from any seekable `std::istream`.
 bool parseGgufStream(std::istream &in, GgufFileSummary &out, std::string *error = nullptr);
 
+/// Parses GGUF v2/v3 metadata and tensor table from an in-memory buffer.
+bool parseGgufFromMemory(const void *data, size_t size, GgufFileSummary &out, std::string *error = nullptr);
+
 /// Opens and parses a GGUF file from `path`.
 bool loadGgufSummary(const std::string &path, GgufFileSummary &out, std::string *error = nullptr);
 

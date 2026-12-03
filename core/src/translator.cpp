@@ -3,7 +3,9 @@
 #include "shadowbar/sentence_splitter.hpp"
 #include "shadowbar/utf8_util.hpp"
 
+#ifndef SHADOWBAR_CORE_LOCAL_ONLY
 #include <curl/curl.h>
+#endif
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -77,6 +79,7 @@ void touchLocalHyMtActivity() {
     }
 }
 
+#ifndef SHADOWBAR_CORE_LOCAL_ONLY
 std::once_flag g_curl_init_once;
 
 void ensureCurlInit() {
@@ -107,6 +110,7 @@ int curlXferCallback(void *clientp, curl_off_t, curl_off_t, curl_off_t, curl_off
     }
     return 0;
 }
+#endif
 
 std::string urlEncode(std::string_view value) {
     std::ostringstream escaped;
@@ -1215,6 +1219,7 @@ std::string stripReasoningTags(std::string_view raw) {
     return out;
 }
 
+#ifndef SHADOWBAR_CORE_LOCAL_ONLY
 std::string formatCurlFailure(CURLcode rc, long timeout_ms) {
     switch (rc) {
     case CURLE_OPERATION_TIMEDOUT:
@@ -1368,6 +1373,15 @@ HttpResponse curlHttpTransport(const HttpRequest &req,
 
     return response;
 }
+#else
+HttpResponse curlHttpTransport(const HttpRequest &,
+                               const std::atomic<bool> &,
+                               HttpStreamChunkCallback) {
+    HttpResponse response;
+    response.error_message = "shadowbar_core built with SHADOWBAR_CORE_LOCAL_ONLY=1 (no libcurl)";
+    return response;
+}
+#endif
 
 static bool isOfflineSupportedTargetLang(std::string_view target_lang) {
     std::string lower;

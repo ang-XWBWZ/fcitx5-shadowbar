@@ -294,6 +294,39 @@ bool parseGgufStream(std::istream &in, GgufFileSummary &out, std::string *error)
     return true;
 }
 
+bool parseGgufFromMemory(const void *data, size_t size, GgufFileSummary &out, std::string *error) {
+    if (!data || size == 0) {
+        if (error) {
+            *error = "empty GGUF memory buffer";
+        }
+        return false;
+    }
+    struct MemBuf : std::streambuf {
+        MemBuf(const char *beg, size_t len) {
+            char *p = const_cast<char *>(beg);
+            setg(p, p, p + len);
+        }
+        pos_type seekoff(off_type off,
+                         std::ios_base::seekdir way,
+                         std::ios_base::openmode which) override {
+            if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+            char *next = nullptr;
+            if (way == std::ios_base::beg) next = eback() + off;
+            else if (way == std::ios_base::cur) next = gptr() + off;
+            else if (way == std::ios_base::end) next = egptr() + off;
+            if (next < eback() || next > egptr()) return pos_type(off_type(-1));
+            setg(eback(), next, egptr());
+            return pos_type(next - eback());
+        }
+        pos_type seekpos(pos_type sp, std::ios_base::openmode which) override {
+            return seekoff(off_type(sp), std::ios_base::beg, which);
+        }
+    };
+    MemBuf buf(static_cast<const char *>(data), size);
+    std::istream in(&buf);
+    return parseGgufStream(in, out, error);
+}
+
 bool loadGgufSummary(const std::string &path, GgufFileSummary &out, std::string *error) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {

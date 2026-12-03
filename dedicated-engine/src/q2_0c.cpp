@@ -12,6 +12,8 @@
 #if (defined(__GNUC__) || defined(__clang__)) && \
     (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace shadowbar::hy_engine {
@@ -795,6 +797,205 @@ bool hasAvx512Bw() {
     return hw;
 }
 
+float computeBiasRange(const QuantizedActivation &act,
+                       size_t tile_begin,
+                       size_t tile_end,
+                       size_t n_tiles) {
+    if (tile_begin == 0 && tile_end == n_tiles) {
+        return act.neg3_weighted_sum;
+    }
+    float bias = 0.0f;
+    const float *gn3 = act.group_neg3.data();
+    for (size_t t = tile_begin; t < tile_end; ++t) {
+        bias += gn3[t];
+    }
+    return bias;
+}
+
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+bool hasArmI8mm() {
+    static const bool hw = []() { return detectCpuCapabilities().arm_i8mm; }();
+    const IsaLevel l = isaLevel();
+    if (l == IsaLevel::Scalar || l == IsaLevel::ArmDotProd || l == IsaLevel::ArmNeon) return false;
+    return hw;
+}
+
+bool hasArmDotProd() {
+    static const bool hw = []() { return detectCpuCapabilities().arm_dotprod; }();
+    const IsaLevel l = isaLevel();
+    if (l == IsaLevel::Scalar || l == IsaLevel::ArmNeon) return false;
+    return hw;
+}
+
+bool hasArmNeon() {
+    static const bool hw = []() { return detectCpuCapabilities().neon; }();
+    return hw && isaLevel() != IsaLevel::Scalar;
+}
+
+#  if defined(__clang__)
+#    define SHADOWBAR_ARM_DOTPROD_ATTR __attribute__((always_inline, target("dotprod")))
+#    define SHADOWBAR_ARM_I8MM_ATTR __attribute__((always_inline, target("i8mm")))
+#    define SHADOWBAR_ARM_DOTPROD_FN __attribute__((target("dotprod")))
+#    define SHADOWBAR_ARM_I8MM_FN __attribute__((target("i8mm")))
+#  else
+#    define SHADOWBAR_ARM_DOTPROD_ATTR __attribute__((always_inline, target("+dotprod")))
+#    define SHADOWBAR_ARM_I8MM_ATTR __attribute__((always_inline, target("+i8mm")))
+#    define SHADOWBAR_ARM_DOTPROD_FN __attribute__((target("+dotprod")))
+#    define SHADOWBAR_ARM_I8MM_FN __attribute__((target("+i8mm")))
+#  endif
+
+__attribute__((always_inline))
+inline int32x4_t dot16Q2Neon(int32x4_t acc, uint8x16_t u, int8x16_t x) {
+    const int8x16_t qs = vreinterpretq_s8_u8(u);
+    int16x8_t prod = vmull_s8(vget_low_s8(qs), vget_low_s8(x));
+    prod = vmlal_high_s8(prod, qs, x);
+    return vpadalq_s16(acc, prod);
+}
+
+SHADOWBAR_ARM_DOTPROD_ATTR
+inline int32x4_t dot16Q2DotProd(int32x4_t acc, uint8x16_t u, int8x16_t x) {
+    return vdotq_s32(acc, vreinterpretq_s8_u8(u), x);
+}
+
+SHADOWBAR_ARM_I8MM_ATTR
+inline int32x4_t dot16Q2I8mm(int32x4_t acc, uint8x16_t u, int8x16_t x) {
+    return vusdotq_s32(acc, u, x);
+}
+
+#define SHADOWBAR_DEFINE_Q2_ARM_KERNELS(SUFFIX, FN_ATTR, DOT_FN)                              \
+    FN_ATTR void gemvRange##SUFFIX(const RepackedQ2_0CMatrix &w,                              \
+                                   const QuantizedActivation &act,                            \
+                                   float *out,                                                \
+                                   size_t row_begin,                                          \
+                                   size_t row_end) {                                          \
+        const size_t n_tiles = w.n_cols / 256;                                                \
+        const size_t r_bytes = w.rowBytes();                                                  \
+        const float bias_x = act.neg3_weighted_sum;                                           \
+        const uint8x16_t mask3 = vdupq_n_u8(0x03u);                                           \
+        size_t r = row_begin;                                                                 \
+        for (; r + 4 <= row_end; r += 4) {                                                    \
+            const uint8_t *rw0 = w.packed_qs.data() + (r + 0) * r_bytes;                      \
+            const uint8_t *rw1 = w.packed_qs.data() + (r + 1) * r_bytes;                      \
+            const uint8_t *rw2 = w.packed_qs.data() + (r + 2) * r_bytes;                      \
+            const uint8_t *rw3 = w.packed_qs.data() + (r + 3) * r_bytes;                      \
+            float32x4_t accf = vdupq_n_f32(0.0f);                                             \
+            for (size_t t = 0; t < n_tiles; ++t) {                                            \
+                const int8_t *xt = act.q.data() + t * 256;                                    \
+                const uint8_t *t0 = rw0 + t * 64;                                             \
+                const uint8_t *t1 = rw1 + t * 64;                                             \
+                const uint8_t *t2 = rw2 + t * 64;                                             \
+                const uint8_t *t3 = rw3 + t * 64;                                             \
+                int32x4_t a0 = vdupq_n_s32(0);                                                \
+                int32x4_t a1 = vdupq_n_s32(0);                                                \
+                int32x4_t a2 = vdupq_n_s32(0);                                                \
+                int32x4_t a3 = vdupq_n_s32(0);                                                \
+                for (size_t j = 0; j < 64; j += 16) {                                         \
+                    const int8x16_t x0 = vld1q_s8(xt + j);                                    \
+                    const int8x16_t x1 = vld1q_s8(xt + 64 + j);                               \
+                    const int8x16_t x2 = vld1q_s8(xt + 128 + j);                              \
+                    const int8x16_t x3 = vld1q_s8(xt + 192 + j);                              \
+                    const uint8x16_t r0 = vld1q_u8(t0 + j);                                   \
+                    const uint8x16_t r1 = vld1q_u8(t1 + j);                                   \
+                    const uint8x16_t r2 = vld1q_u8(t2 + j);                                   \
+                    const uint8x16_t r3 = vld1q_u8(t3 + j);                                   \
+                    a0 = DOT_FN(a0, vandq_u8(r0, mask3), x0);                                 \
+                    a0 = DOT_FN(a0, vandq_u8(vshrq_n_u8(r0, 2), mask3), x1);                  \
+                    a0 = DOT_FN(a0, vandq_u8(vshrq_n_u8(r0, 4), mask3), x2);                  \
+                    a0 = DOT_FN(a0, vshrq_n_u8(r0, 6), x3);                                   \
+                    a1 = DOT_FN(a1, vandq_u8(r1, mask3), x0);                                 \
+                    a1 = DOT_FN(a1, vandq_u8(vshrq_n_u8(r1, 2), mask3), x1);                  \
+                    a1 = DOT_FN(a1, vandq_u8(vshrq_n_u8(r1, 4), mask3), x2);                  \
+                    a1 = DOT_FN(a1, vshrq_n_u8(r1, 6), x3);                                   \
+                    a2 = DOT_FN(a2, vandq_u8(r2, mask3), x0);                                 \
+                    a2 = DOT_FN(a2, vandq_u8(vshrq_n_u8(r2, 2), mask3), x1);                  \
+                    a2 = DOT_FN(a2, vandq_u8(vshrq_n_u8(r2, 4), mask3), x2);                  \
+                    a2 = DOT_FN(a2, vshrq_n_u8(r2, 6), x3);                                   \
+                    a3 = DOT_FN(a3, vandq_u8(r3, mask3), x0);                                 \
+                    a3 = DOT_FN(a3, vandq_u8(vshrq_n_u8(r3, 2), mask3), x1);                  \
+                    a3 = DOT_FN(a3, vandq_u8(vshrq_n_u8(r3, 4), mask3), x2);                  \
+                    a3 = DOT_FN(a3, vshrq_n_u8(r3, 6), x3);                                   \
+                }                                                                             \
+                const int32x4_t dots = {vaddvq_s32(a0), vaddvq_s32(a1),                       \
+                                        vaddvq_s32(a2), vaddvq_s32(a3)};                      \
+                const float32x4_t sc = vdupq_n_f32(act.group_scales.data()[t]);               \
+                accf = vfmaq_f32(accf, vcvtq_f32_s32(dots), sc);                              \
+            }                                                                                 \
+            const float32x4_t rs = vld1q_f32(w.row_scales.data() + r);                        \
+            const float32x4_t sum = vfmaq_f32(vdupq_n_f32(bias_x), accf, vdupq_n_f32(2.0f));  \
+            vst1q_f32(out + r, vmulq_f32(rs, sum));                                           \
+        }                                                                                     \
+        for (; r < row_end; ++r) {                                                            \
+            const uint8_t *row_w = w.packed_qs.data() + r * r_bytes;                          \
+            float pos2_sum = 0.0f;                                                            \
+            for (size_t t = 0; t < n_tiles; ++t) {                                            \
+                const uint8_t *tile = row_w + t * 64;                                         \
+                const int8_t *xt = act.q.data() + t * 256;                                    \
+                int32x4_t a = vdupq_n_s32(0);                                                 \
+                for (size_t j = 0; j < 64; j += 16) {                                         \
+                    const uint8x16_t raw = vld1q_u8(tile + j);                                \
+                    a = DOT_FN(a, vandq_u8(raw, mask3), vld1q_s8(xt + j));                    \
+                    a = DOT_FN(a, vandq_u8(vshrq_n_u8(raw, 2), mask3), vld1q_s8(xt + 64 + j));\
+                    a = DOT_FN(a, vandq_u8(vshrq_n_u8(raw, 4), mask3), vld1q_s8(xt + 128 + j));\
+                    a = DOT_FN(a, vshrq_n_u8(raw, 6), vld1q_s8(xt + 192 + j));                \
+                }                                                                             \
+                pos2_sum += static_cast<float>(vaddvq_s32(a)) * act.group_scales.data()[t];   \
+            }                                                                                 \
+            out[r] = w.row_scales.data()[r] * (2.0f * pos2_sum + bias_x);                     \
+        }                                                                                     \
+    }                                                                                         \
+    FN_ATTR void gemmBatchRange##SUFFIX(const RepackedQ2_0CMatrix &w,                         \
+                                        const QuantizedActivation *acts,                      \
+                                        size_t n_tokens,                                      \
+                                        float *out,                                           \
+                                        size_t out_stride,                                    \
+                                        size_t row_begin,                                     \
+                                        size_t row_end,                                       \
+                                        size_t tile_begin,                                    \
+                                        size_t tile_end,                                      \
+                                        bool accum) {                                         \
+        const size_t n_tiles = w.n_cols / 256;                                                \
+        const size_t t_end = (tile_end == 0) ? n_tiles : std::min(tile_end, n_tiles);         \
+        const size_t t_begin = std::min(tile_begin, t_end);                                   \
+        if (!accum && t_begin == 0 && t_end == n_tiles) {                                     \
+            for (size_t k = 0; k < n_tokens; ++k) {                                           \
+                gemvRange##SUFFIX(w, acts[k], out + k * out_stride, row_begin, row_end);       \
+            }                                                                                 \
+            return;                                                                           \
+        }                                                                                     \
+        const size_t r_bytes = w.rowBytes();                                                  \
+        const uint8x16_t mask3 = vdupq_n_u8(0x03u);                                           \
+        for (size_t k = 0; k < n_tokens; ++k) {                                               \
+            const QuantizedActivation &act = acts[k];                                         \
+            const float bias_x = computeBiasRange(act, t_begin, t_end, n_tiles);              \
+            float *dst = out + k * out_stride;                                                \
+            for (size_t r = row_begin; r < row_end; ++r) {                                    \
+                const uint8_t *row_w = w.packed_qs.data() + r * r_bytes;                      \
+                float pos2_sum = 0.0f;                                                        \
+                for (size_t t = t_begin; t < t_end; ++t) {                                    \
+                    const uint8_t *tile = row_w + t * 64;                                     \
+                    const int8_t *xt = act.q.data() + t * 256;                                \
+                    int32x4_t a = vdupq_n_s32(0);                                             \
+                    for (size_t j = 0; j < 64; j += 16) {                                     \
+                        const uint8x16_t raw = vld1q_u8(tile + j);                            \
+                        a = DOT_FN(a, vandq_u8(raw, mask3), vld1q_s8(xt + j));                \
+                        a = DOT_FN(a, vandq_u8(vshrq_n_u8(raw, 2), mask3), vld1q_s8(xt + 64 + j)); \
+                        a = DOT_FN(a, vandq_u8(vshrq_n_u8(raw, 4), mask3), vld1q_s8(xt + 128 + j)); \
+                        a = DOT_FN(a, vshrq_n_u8(raw, 6), vld1q_s8(xt + 192 + j));            \
+                    }                                                                         \
+                    pos2_sum += static_cast<float>(vaddvq_s32(a)) * act.group_scales.data()[t]; \
+                }                                                                             \
+                const float val = w.row_scales.data()[r] * (2.0f * pos2_sum + bias_x);        \
+                dst[r] = accum ? (dst[r] + val) : val;                                        \
+            }                                                                                 \
+        }                                                                                     \
+    }
+
+SHADOWBAR_DEFINE_Q2_ARM_KERNELS(ArmI8mm, SHADOWBAR_ARM_I8MM_FN, dot16Q2I8mm)
+SHADOWBAR_DEFINE_Q2_ARM_KERNELS(ArmDotProd, SHADOWBAR_ARM_DOTPROD_FN, dot16Q2DotProd)
+SHADOWBAR_DEFINE_Q2_ARM_KERNELS(ArmNeon, , dot16Q2Neon)
+#undef SHADOWBAR_DEFINE_Q2_ARM_KERNELS
+#endif
+
 } // namespace
 
 void gemvQ2_0CRepacked(const RepackedQ2_0CMatrix &w,
@@ -811,6 +1012,19 @@ void gemvQ2_0CRepacked(const RepackedQ2_0CMatrix &w,
         }
         if (hasAvx512Bw()) {
             gemvRangeAvx512Bw(w, act, out, begin, end);
+            return;
+        }
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        if (hasArmI8mm()) {
+            gemvRangeArmI8mm(w, act, out, begin, end);
+            return;
+        }
+        if (hasArmDotProd()) {
+            gemvRangeArmDotProd(w, act, out, begin, end);
+            return;
+        }
+        if (hasArmNeon()) {
+            gemvRangeArmNeon(w, act, out, begin, end);
             return;
         }
 #endif
@@ -850,21 +1064,6 @@ inline __m128i hsum4Epi32(__m512i a0, __m512i a1, __m512i a2, __m512i a3) {
     const __m128i h01 = _mm_hadd_epi32(c0, c1);
     const __m128i h23 = _mm_hadd_epi32(c2, c3);
     return _mm_hadd_epi32(h01, h23);
-}
-
-float computeBiasRange(const QuantizedActivation &act,
-                       size_t tile_begin,
-                       size_t tile_end,
-                       size_t n_tiles) {
-    if (tile_begin == 0 && tile_end == n_tiles) {
-        return act.neg3_weighted_sum;
-    }
-    float bias = 0.0f;
-    const float *gn3 = act.group_neg3.data();
-    for (size_t t = tile_begin; t < tile_end; ++t) {
-        bias += gn3[t];
-    }
-    return bias;
 }
 
 __attribute__((always_inline, target("avx512f,avx512bw,avx512vl")))
@@ -1353,6 +1552,23 @@ void gemmQ2_0CRepackedRangeImpl(const RepackedQ2_0CMatrix &w,
     auto run_range = [&](size_t rel_begin, size_t rel_end) {
         const size_t abs_begin = row_begin + rel_begin;
         const size_t abs_end = row_begin + rel_end;
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        if (hasArmI8mm()) {
+            gemmBatchRangeArmI8mm(w, acts, n_tokens, out, out_stride, abs_begin, abs_end,
+                                  col_tile_begin, t_end, accum);
+            return;
+        }
+        if (hasArmDotProd()) {
+            gemmBatchRangeArmDotProd(w, acts, n_tokens, out, out_stride, abs_begin, abs_end,
+                                     col_tile_begin, t_end, accum);
+            return;
+        }
+        if (hasArmNeon()) {
+            gemmBatchRangeArmNeon(w, acts, n_tokens, out, out_stride, abs_begin, abs_end,
+                                  col_tile_begin, t_end, accum);
+            return;
+        }
+#endif
         if (!accum) {
             gemmBatchRangeScalar(w, acts, n_tokens, out, out_stride, abs_begin, abs_end,
                                  col_tile_begin, t_end);
@@ -1622,6 +1838,19 @@ void fusedRmsNormQkvQ2_0C(const float *hidden_in,
                 gemvRangeAvx512Bw(mat, scratch_act, dst, b, e);
                 return;
             }
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+            if (hasArmI8mm()) {
+                gemvRangeArmI8mm(mat, scratch_act, dst, b, e);
+                return;
+            }
+            if (hasArmDotProd()) {
+                gemvRangeArmDotProd(mat, scratch_act, dst, b, e);
+                return;
+            }
+            if (hasArmNeon()) {
+                gemvRangeArmNeon(mat, scratch_act, dst, b, e);
+                return;
+            }
 #endif
             gemvRangeScalar(mat, scratch_act, dst, b, e);
         };
@@ -1675,6 +1904,17 @@ void fusedRmsNormSwigluMlpQ2_0C(const float *hidden_in,
             fusedSwigluRangeAvx512Bw(w_gate, w_up, scratch_act, up_out, begin, end);
             return;
         }
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        if (hasArmI8mm()) {
+            gemvRangeArmI8mm(w_gate, scratch_act, gate_scratch, begin, end);
+            gemvRangeArmI8mm(w_up, scratch_act, up_out, begin, end);
+        } else if (hasArmDotProd()) {
+            gemvRangeArmDotProd(w_gate, scratch_act, gate_scratch, begin, end);
+            gemvRangeArmDotProd(w_up, scratch_act, up_out, begin, end);
+        } else if (hasArmNeon()) {
+            gemvRangeArmNeon(w_gate, scratch_act, gate_scratch, begin, end);
+            gemvRangeArmNeon(w_up, scratch_act, up_out, begin, end);
+        } else
 #endif
         {
             gemvRangeScalar(w_gate, scratch_act, gate_scratch, begin, end);

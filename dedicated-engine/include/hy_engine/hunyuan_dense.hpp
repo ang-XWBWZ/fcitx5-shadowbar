@@ -2,6 +2,7 @@
 
 #include "hy_engine/gguf_loader.hpp"
 #include "hy_engine/npu_q2_gemm.hpp"
+#include "hy_engine/pal.hpp"
 #include "hy_engine/q2_0c.hpp"
 #include "hy_engine/q6_k.hpp"
 #include "hy_engine/thread_pool.hpp"
@@ -119,6 +120,11 @@ public:
                       size_t num_threads = 10,
                       std::string *error = nullptr);
 
+    /// Loads `Hy-MT2-1.8B-2Bit.gguf` directly from an open POSIX/Android SAF file descriptor.
+    bool loadFromFd(int fd,
+                    size_t num_threads = 0,
+                    std::string *error = nullptr);
+
     /// Enables 32-core XDNA2 NPU heterogeneous offload during `prefillTokens`
     /// using a single unified `2048x2048` NPU kernel (zero PDI context switches).
     bool enableNpuPrefill(const std::string &pdi_path,
@@ -179,11 +185,10 @@ public:
 
 private:
     void releaseMmap();
+    bool loadFromMappedFile(size_t num_threads, std::string *error);
 
     GgufFileSummary summary_;
-    int fd_ = -1;
-    void *mmap_base_ = nullptr;
-    size_t mmap_size_ = 0;
+    pal::MappedFile mapped_file_;
 
     const BlockQ6_K *tok_embd_ = nullptr;
     RepackedQ6_KMatrix lm_head_;

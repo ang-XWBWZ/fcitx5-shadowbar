@@ -1,10 +1,13 @@
 #include "hy_engine/bpe_tokenizer.hpp"
+#include "hy_engine/pal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <istream>
 #include <limits>
+#include <streambuf>
 
 namespace shadowbar::hy_engine {
 
@@ -320,17 +323,59 @@ std::vector<std::string_view> preTokenizeHunyuan(std::string_view text) {
 } // namespace
 
 bool GgufBpeTokenizer::loadFromGguf(const std::string &path, std::string *error) {
-    id_to_token_.clear();
-    token_types_.clear();
-    token_to_id_.clear();
-    merge_ranks_.clear();
-    special_tokens_desc_.clear();
-
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         if (error) *error = "cannot open GGUF for tokenizer: " + path;
         return false;
     }
+    return loadFromStream(in, error);
+}
+
+bool GgufBpeTokenizer::loadFromFd(int fd, std::string *error) {
+    pal::MappedFile mf;
+    if (!mf.openFromFd(fd, error)) {
+        return false;
+    }
+    return loadFromMemory(mf.data(), mf.size(), error);
+}
+
+bool GgufBpeTokenizer::loadFromMemory(const void *data, size_t size, std::string *error) {
+    if (!data || size == 0) {
+        if (error) *error = "empty memory buffer for tokenizer";
+        return false;
+    }
+    struct MemBuf : std::streambuf {
+        MemBuf(const char *beg, size_t len) {
+            char *p = const_cast<char *>(beg);
+            setg(p, p, p + len);
+        }
+        pos_type seekoff(off_type off,
+                         std::ios_base::seekdir way,
+                         std::ios_base::openmode which) override {
+            if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+            char *next = nullptr;
+            if (way == std::ios_base::beg) next = eback() + off;
+            else if (way == std::ios_base::cur) next = gptr() + off;
+            else if (way == std::ios_base::end) next = egptr() + off;
+            if (next < eback() || next > egptr()) return pos_type(off_type(-1));
+            setg(eback(), next, egptr());
+            return pos_type(next - eback());
+        }
+        pos_type seekpos(pos_type sp, std::ios_base::openmode which) override {
+            return seekoff(off_type(sp), std::ios_base::beg, which);
+        }
+    };
+    MemBuf buf(static_cast<const char *>(data), size);
+    std::istream in(&buf);
+    return loadFromStream(in, error);
+}
+
+bool GgufBpeTokenizer::loadFromStream(std::istream &in, std::string *error) {
+    id_to_token_.clear();
+    token_types_.clear();
+    token_to_id_.clear();
+    merge_ranks_.clear();
+    special_tokens_desc_.clear();
 
     uint32_t magic = 0, version = 0;
     uint64_t n_tensors = 0, n_kv = 0;

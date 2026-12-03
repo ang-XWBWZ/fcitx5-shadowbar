@@ -14,6 +14,8 @@ namespace shadowbar::hy_engine {
 class GgufBpeTokenizer {
 public:
     bool loadFromGguf(const std::string &path, std::string *error = nullptr);
+    bool loadFromFd(int fd, std::string *error = nullptr);
+    bool loadFromMemory(const void *data, size_t size, std::string *error = nullptr);
 
     bool isLoaded() const { return !id_to_token_.empty(); }
     size_t vocabSize() const { return id_to_token_.size(); }
@@ -37,6 +39,7 @@ public:
     std::string decodePiece(int32_t token_id, bool skip_special = true) const;
 
 private:
+    bool loadFromStream(std::istream &in, std::string *error);
     std::vector<std::string> bpeSplitWord(std::string_view piece) const;
 
     int32_t bos_id_ = 120000;
